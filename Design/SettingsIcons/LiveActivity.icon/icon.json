@@ -1,0 +1,66 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.13500,0.14000,0.16000,1.00000",
+      "srgb:0.04000,0.04200,0.05200,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "name": "LivePulse",
+      "layers": [
+        {
+          "name": "LivePulse",
+          "image-name": "live-pulse.svg",
+          "glass": true,
+          "specular": true,
+          "fill": {
+            "linear-gradient": [
+              "srgb:1.00000,1.00000,1.00000,1.00000",
+              "srgb:1.00000,0.82353,0.82353,1.00000"
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.45
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.22
+      }
+    },
+    {
+      "name": "LivePill",
+      "layers": [
+        {
+          "name": "LivePill",
+          "image-name": "live-pill.svg",
+          "glass": true,
+          "specular": true,
+          "fill": {
+            "linear-gradient": [
+              "srgb:1.00000,0.41961,0.41961,1.00000",
+              "srgb:1.00000,0.23137,0.18824,1.00000"
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.45
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.42
+      }
+    }
+  ],
+  "supported-platforms": {
+    "circles": [
+      "watchOS"
+    ],
+    "squares": "shared"
+  }
+}

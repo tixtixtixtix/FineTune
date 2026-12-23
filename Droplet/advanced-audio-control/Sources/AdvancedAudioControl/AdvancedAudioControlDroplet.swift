@@ -11,7 +11,7 @@
 
 import AppKit
 import Combine
-import DroppyKit
+@_weakLinked import DroppyKit
 import SwiftUI
 
 /// The class Droppy's loader instantiates, named in the bundle's `NSPrincipalClass`.
@@ -33,6 +33,8 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
     let engine = DropletAudioEngine()
     private var layoutInvalidationCancellables: Set<AnyCancellable> = []
     private var activePresentation: ExpandedSurfacePresentation?
+    private let liveActivitySubject = CurrentValueSubject<LiveActivityState?, Never>(nil)
+    private var currentLiveActivitySeat: DropletLiveActivitySeat = .none(.idle)
 
     public func activate(host: DropletHost) throws {
         self.host = host
@@ -52,10 +54,7 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
             appCounts,
             deviceCounts,
             engine.$selectedControlTab.removeDuplicates(),
-            Publishers.CombineLatest(
-                engine.$isEQMode.removeDuplicates(),
-                engine.$selectedEQAppID.removeDuplicates()
-            )
+            engine.$selectedEQAppID.removeDuplicates()
         )
         .dropFirst()
         // @Published emits on willSet; receive(on: DispatchQueue.main) guarantees Droppy reads
@@ -68,18 +67,61 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
         }
         .store(in: &layoutInvalidationCancellables)
 
+        // Persistent Live Activity beside the notch ONLY for active Audio Mute & Mic Mute (NEVER Boost).
+        Publishers.CombineLatest4(
+            engine.$liveActivityEnabled.removeDuplicates(),
+            engine.$showPersistentMuteBesideNotch.removeDuplicates(),
+            engine.$isGlobalMuted.removeDuplicates(),
+            engine.$isMicMuted.removeDuplicates()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _, _, _, _ in
+            self?.syncMuteLiveActivity()
+        }
+        .store(in: &layoutInvalidationCancellables)
+
+        syncMuteLiveActivity()
         registerShortcuts(with: host)
         host.log.info("Advanced Audio Control activated")
     }
 
     public func deactivate() {
         layoutInvalidationCancellables.removeAll()
+        liveActivitySubject.send(nil)
         if activePresentation != nil {
             host?.notchSurface.dismissExpandedSurface(Self.mixerExpandedSurfaceID)
             activePresentation = nil
         }
         engine.deactivate()
         host = nil
+    }
+
+    private func syncMuteLiveActivity() {
+        guard engine.hasPersistentMuteLiveActivity else {
+            if liveActivitySubject.value != nil {
+                liveActivitySubject.send(nil)
+            }
+            return
+        }
+
+        let nextState = LiveActivityState(
+            priority: .status,
+            kind: .custom,
+            accessibilityTitle: "Audio Mute",
+            accessibilityValue: { [weak engine] in engine?.liveActivityAccessibilityValue ?? "" },
+            isInteractive: false,
+            joinsPersistentActivitySet: true,
+            compactPresentation: CompactLiveActivityPresentationMetadata(
+                id: "aac.mute-status",
+                accessibilityLabel: "Audio Control",
+                accessibilityValue: "",
+                preferredWidth: 68
+            ),
+            expandedWidgetID: Self.mixerWidgetID.rawValue
+        )
+        if liveActivitySubject.value != nextState {
+            liveActivitySubject.send(nextState)
+        }
     }
 
     // MARK: - Actions & Shortcuts
@@ -127,7 +169,7 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
     func openExpandedMixer(triggersHaptic: Bool = true) {
         guard let host else { return }
         engine.refreshAudioApps()
-        if engine.isEQMode, let eqPID = engine.selectedEQAppID {
+        if let eqPID = engine.selectedEQAppID {
             engine.ensureSpectrumTap(for: eqPID)
         }
         let req = ExpandedSurfacePresentationRequest(
@@ -207,7 +249,10 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
             return 34 + 8 + devicesHeight + 8 + 22 + 14 + inputAppsInnerHeight
         }
 
-        let hasEQ = engine.isEQMode && engine.selectedEQAppID != nil
+        let hasEQ: Bool = {
+            guard let eqID = engine.selectedEQAppID else { return false }
+            return engine.apps.contains(where: { $0.id == eqID })
+        }()
         let eqCardWidth = max(cardWidth - 14, 240)
         // InlineThreeBandEqualizerView: 10pt top + graph (width / 2.02) + 18pt labels + 10pt bottom + 7pt VStack gap
         let eqBlockHeight: CGFloat = hasEQ ? (floor(eqCardWidth / 2.02) + 45) : 0
@@ -329,6 +374,31 @@ extension AdvancedAudioControlDroplet: ExpandedSurfaceHosting, ExpandedSurfacePr
         if activePresentation?.id == presentation.id {
             activePresentation = nil
         }
+        engine.closeEqualizerIfOpen()
+    }
+}
+
+// MARK: - Live Activity (Persistent Audio Mute & Mic Mute Beside Notch — Never Boost)
+
+extension AdvancedAudioControlDroplet: LiveActivityProviding {
+    public var liveActivityState: AnyPublisher<LiveActivityState?, Never> {
+        liveActivitySubject.eraseToAnyPublisher()
+    }
+
+    public func liveActivitySeatDidChange(_ seat: DropletLiveActivitySeat) {
+        currentLiveActivitySeat = seat
+    }
+
+    public func makeCompactLeading(context: CompactLiveActivityContext) -> AnyView {
+        scopedStorage(AudioMuteLiveActivityLeading(engine: engine, context: context))
+    }
+
+    public func makeCompactTrailing(context: CompactLiveActivityContext) -> AnyView {
+        scopedStorage(AudioMuteLiveActivityTrailing(engine: engine, context: context))
+    }
+
+    public func makeCompanionCompact(context: CompactLiveActivityContext) -> AnyView {
+        scopedStorage(AudioMuteCompanionMark(engine: engine, context: context))
     }
 }
 
@@ -339,7 +409,9 @@ extension AdvancedAudioControlDroplet: SettingsPaneProviding, SettingsPagesProvi
         [
             SettingsSearchEntry(title: "Output & input per app", keywords: ["routing", "app", "speakers", "headphones", "microphone", "mic", "input", "global master"]),
             SettingsSearchEntry(title: "Preferred devices", keywords: ["priority", "automatic", "output order", "input order", "switch"]),
-            SettingsSearchEntry(title: "Equalizer & Boost", keywords: ["eq", "boost", "200%", "limiter", "low", "mid", "high"])
+            SettingsSearchEntry(title: "Equalizer & Boost", keywords: ["eq", "boost", "200%", "limiter", "low", "mid", "high", "waveform", "sensitivity"]),
+            SettingsSearchEntry(title: "Live Activity", keywords: ["live activity", "notch", "compact", "expanded", "mute", "mic", "boost", "hud", "indicator"]),
+            SettingsSearchEntry(title: "Animation speed", keywords: ["speed", "smooth", "turtle", "human", "cheetah", "eagle", "slider", "bars"])
         ]
     }
 
@@ -365,6 +437,8 @@ extension AdvancedAudioControlDroplet: SettingsPaneProviding, SettingsPagesProvi
             return scopedStorage(OutputPerAppSettingsPage(engine: engine))
         case AudioControlSettingsPageID.equalizerBoost:
             return scopedStorage(EqualizerBoostSettingsPage(engine: engine))
+        case AudioControlSettingsPageID.liveActivity:
+            return scopedStorage(LiveActivitySettingsPage(engine: engine))
         default:
             return nil
         }
@@ -428,9 +502,12 @@ extension AdvancedAudioControlDroplet: MCPToolProviding {
         case "get_audio_state":
             let payload: [String: Any] = [
                 "boostMode": engine.isBoostMode,
-                "eqMode": engine.isEQMode,
+                "eqAppPID": engine.selectedEQAppID.map(Int.init) as Any,
                 "globalMuted": engine.isGlobalMuted,
                 "micMuted": engine.isMicMuted,
+                "liveActivityEnabled": engine.liveActivityEnabled,
+                "liveActivityStyle": engine.liveActivityStyle.rawValue,
+                "showPersistentMuteBesideNotch": engine.showPersistentMuteBesideNotch,
                 "activeOutputUID": engine.activeOutputUID,
                 "activeInputUID": engine.activeInputUID,
                 "globalMasterUID": engine.resolvedGlobalMasterUID,

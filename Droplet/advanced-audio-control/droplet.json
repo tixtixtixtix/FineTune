@@ -19,15 +19,16 @@
     "hud"
   ],
   "capabilityReasons": {
-    "shelf-read": "Reads shelf state so live audio spectrum updates pause while the notch is closed.",
+    "shelf-read": "Reads shelf state so live audio spectrum updates pause and inline EQ auto-closes when the notch collapses.",
     "shelf-write": "Updates widget height dynamically as apps start or stop playing audio.",
     "expanded-surface": "Opens the full Advanced Audio Control mixer that grows dynamically with all active apps and inline 3-band EQ.",
     "global-shortcuts": "Registers global shortcuts to open Advanced Audio Control, toggle Global Mute, toggle Microphone Mute, and toggle 200% Boost Mode.",
-    "hud": "Shows brief feedback when switching Boost Mode, Global Mute, Microphone Mute, or Global Master output."
+    "hud": "Shows compact or expanded notch feedback when toggling Audio Mute, Microphone Mute, Boost Mode, or Global Master output."
   },
   "surfaces": [
     "shelf-widget",
     "expanded-surface",
+    "live-activity",
     "settings-pane"
   ],
   "icon": "AdvancedAudioControl.icon",

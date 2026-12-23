@@ -10,7 +10,7 @@ import AppKit
 import AudioToolbox
 import Combine
 import Darwin
-import DroppyKit
+@_weakLinked import DroppyKit
 import Foundation
 import SwiftUI
 
@@ -26,49 +26,212 @@ public final class DropletAudioEngine: ObservableObject {
     @Published public private(set) var apps: [DropletAudioApp] = []
     @Published public private(set) var inputApps: [DropletInputApp] = []
 
+    // Custom Live Activity presentation style (stored in our droplet's own Settings page)
+    public enum AudioLiveActivityStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+        case compact = "compact"
+        case expanded = "expanded"
+
+        public var id: String { rawValue }
+
+        public var title: String {
+            switch self {
+            case .compact: return "Compact"
+            case .expanded: return "Expanded"
+            }
+        }
+
+        public var subtitle: String {
+            switch self {
+            case .compact: return "Wraps tightly around the notch"
+            case .expanded: return "Sits cleanly below the notch"
+            }
+        }
+    }
+
+    // Smooth volume bar animation speed (Droppy-style 4-option animal toggle)
+    public enum SliderBarAnimationSpeed: String, CaseIterable, Identifiable, Codable, Sendable {
+        case turtle = "turtle"
+        case human = "human"
+        case cheetah = "cheetah"
+        case eagle = "eagle"
+
+        public var id: String { rawValue }
+
+        public var symbolName: String {
+            switch self {
+            case .turtle: return "tortoise.fill"
+            case .human: return "person.fill"
+            case .cheetah: return "cat.fill"
+            case .eagle: return "bird.fill"
+            }
+        }
+
+        public var tooltipTitle: String {
+            switch self {
+            case .turtle: return "Turtle (Slower)"
+            case .human: return "Human (Default)"
+            case .cheetah: return "Cheetah (Snappier)"
+            case .eagle: return "Eagle (Instant)"
+            }
+        }
+
+        /// Animation curve for volume bar fill scaling and EQ curve gliding; `nil` disables smoothing completely.
+        public var barAnimation: Animation? {
+            switch self {
+            case .turtle: return .smooth(duration: 0.48)
+            case .human: return DroppyAnimation.state
+            case .cheetah: return .smooth(duration: 0.13)
+            case .eagle: return nil
+            }
+        }
+
+        /// Animation curve for percentage numeric transitions; `nil` disables numeric smoothing completely.
+        public var numericAnimation: Animation? {
+            switch self {
+            case .turtle: return .easeOut(duration: 0.22)
+            case .human: return DroppyAnimation.hoverQuick
+            case .cheetah: return .easeOut(duration: 0.06)
+            case .eagle: return nil
+            }
+        }
+    }
+
+    public enum LiveActivityPreviewKind: Sendable {
+        case audioMuted
+        case audioUnmuted
+        case micMuted
+        case micUnmuted
+        case boostOn
+        case boostOff
+    }
+
     // Shared live HUD state for smooth in-place morphing across Boost, Mute, and Global Master
+    // Supports both Compact (tight notch strip) and Expanded (below-notch card) styles 1:1.
     public struct AudioHUDState: Equatable, Sendable {
         public let symbol: String
         public let symbolColor: Color
-        public let trailingText: String
-        public let trailingColor: Color
+        public let compactTrailingText: String
+        public let compactTrailingColor: Color
+        public let expandedTopText: String
+        public let expandedTopColor: Color
+        public let expandedTopEmphasized: Bool
+        public let expandedBottomText: String
+        public let expandedBottomColor: Color
+        public let expandedBottomEmphasized: Bool
         public let key: String
     }
+
+    private static let muteCoral = Color(red: 1.0, green: 0.34, blue: 0.34)
+    private static let boostAmber = Color(red: 0.98, green: 0.62, blue: 0.08)
 
     @Published public private(set) var hudState = AudioHUDState(
         symbol: "speaker.wave.2.fill",
         symbolColor: .white,
-        trailingText: "On",
-        trailingColor: .white,
+        compactTrailingText: "Unmuted",
+        compactTrailingColor: .white,
+        expandedTopText: "Unmuted",
+        expandedTopColor: Color.white.opacity(0.55),
+        expandedTopEmphasized: false,
+        expandedBottomText: "All Audio",
+        expandedBottomColor: .white,
+        expandedBottomEmphasized: true,
         key: "init"
     )
 
+    // Custom Live Activity settings (configured on our dedicated Live Activity Settings page)
+    @Published public var liveActivityEnabled: Bool = true {
+        didSet {
+            guard oldValue != liveActivityEnabled else { return }
+            persistPreferences()
+        }
+    }
+    @Published public var liveActivityStyle: AudioLiveActivityStyle = .compact {
+        didSet {
+            guard oldValue != liveActivityStyle else { return }
+            persistPreferences()
+        }
+    }
+    @Published public var showPersistentMuteBesideNotch: Bool = true {
+        didSet {
+            guard oldValue != showPersistentMuteBesideNotch else { return }
+            persistPreferences()
+        }
+    }
+
+    /// True only when Audio Mute or Mic Mute should persistently sit beside the notch (NEVER Boost).
+    public var hasPersistentMuteLiveActivity: Bool {
+        liveActivityEnabled && showPersistentMuteBesideNotch && (isGlobalMuted || isMicMuted)
+    }
+
+    public var liveActivityAccessibilityValue: String {
+        switch (isGlobalMuted, isMicMuted) {
+        case (true, true): return "\(activeOutputDisplayName) and \(activeInputDisplayName) Muted"
+        case (true, false): return "\(activeOutputDisplayName) Muted"
+        case (false, true): return "\(activeInputDisplayName) Muted"
+        case (false, false): return ""
+        }
+    }
+
+    public var activeOutputDisplayName: String {
+        if let active = outputDevices.first(where: { $0.uid == activeOutputUID }) {
+            return active.name
+        }
+        if let master = outputDevices.first(where: { $0.uid == resolvedGlobalMasterUID }) {
+            return master.name
+        }
+        return outputDevices.first?.name ?? "All Audio"
+    }
+
+    public var activeInputDisplayName: String {
+        if let active = inputDevices.first(where: { $0.uid == activeInputUID }) {
+            return active.name
+        }
+        return inputDevices.first?.name ?? "Microphone"
+    }
+
+    // Smooth slider bar speed (default: Human = DroppyAnimation.state)
+    @Published public var sliderBarAnimationSpeed: SliderBarAnimationSpeed = .human {
+        didSet {
+            guard oldValue != sliderBarAnimationSpeed else { return }
+            persistPreferences()
+        }
+    }
+
+    // Temporary EQ live waveform sensitivity test tuner (global switch + global & 5-band sensitivity EQ)
+    @Published public var waveformSensitivity: DropletWaveformSensitivityConfig = .default {
+        didSet {
+            guard oldValue != waveformSensitivity else { return }
+            syncWaveformSensitivityToTaps()
+            persistPreferences()
+        }
+    }
+
     // UI Mode State (Notch)
-    @Published public var selectedControlTab: ControlTab = .output
+    @Published public var selectedControlTab: ControlTab = .output {
+        didSet {
+            if selectedControlTab != .output, selectedEQAppID != nil {
+                selectedEQAppID = nil
+            }
+        }
+    }
     @Published public var isBoostMode: Bool = false {
         didSet {
             guard oldValue != isBoostMode else { return }
             persistPreferences()
-            presentSharedAudioHUD(
-                symbol: isBoostMode ? "bolt.fill" : "bolt.slash.fill",
-                symbolColor: isBoostMode ? Color(red: 0.96, green: 0.58, blue: 0.06) : Color.white.opacity(0.75),
-                trailingText: isBoostMode ? "200%" : "100%",
-                trailingColor: isBoostMode ? Color(red: 1.0, green: 0.68, blue: 0.18) : Color.white.opacity(0.80),
-                key: isBoostMode ? "boost-on" : "boost-off",
-                accessibilityLabel: isBoostMode ? "Boost Mode on, 200 percent" : "Boost Mode off, 100 percent"
-            )
-        }
-    }
-    @Published public var isEQMode: Bool = false {
-        didSet {
-            if !isEQMode {
-                selectedEQAppID = nil
-            }
+            presentBoostHUD(enabled: isBoostMode)
         }
     }
     @Published public var selectedEQAppID: pid_t? = nil {
         didSet {
             if let pid = selectedEQAppID {
+                ensureSpectrumTap(for: pid)
+            }
+        }
+    }
+    /// Temporary Settings preview app PID so the Waveform Sensitivity Test page keeps a live FFT tap active while open.
+    @Published public var previewSpectrumAppID: pid_t? = nil {
+        didSet {
+            if let pid = previewSpectrumAppID {
                 ensureSpectrumTap(for: pid)
             }
         }
@@ -189,6 +352,8 @@ public final class DropletAudioEngine: ObservableObject {
     private var deviceOutputStreamListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
     private var deviceInputStreamListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
     private var volumeListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
+    private var outputMuteListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
+    private var inputMuteListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
 
     private var processPollTimer: Timer?
     private var preferredSettleTasks: [Task<Void, Never>] = []
@@ -201,6 +366,7 @@ public final class DropletAudioEngine: ObservableObject {
     private var manualInputOverrideDuringCapture = false
     private var draggingDeviceUID: String? = nil
     private var visibleSurfaceCount: Int = 0
+    private var visibleNotchSurfaceCount: Int = 0
     private var cancellables: Set<AnyCancellable> = []
 
     // Performance caches (avoid repeated IconServices / sysctl / realpath / NSWorkspace work on MainActor)
@@ -234,6 +400,11 @@ public final class DropletAudioEngine: ObservableObject {
         static let appEQ = "audio.appEQ"
         static let defaultPreset = "audio.defaultEQPreset"
         static let softLimiter = "audio.softLimiter"
+        static let liveActivityEnabled = "liveActivity.enabled"
+        static let liveActivityStyle = "liveActivity.style"
+        static let liveActivityPersistentMute = "liveActivity.persistentMute"
+        static let sliderBarAnimationSpeed = "ui.sliderBarAnimationSpeed"
+        static let waveformSensitivity = "eq.waveformSensitivity"
     }
 
     public init() {}
@@ -260,12 +431,15 @@ public final class DropletAudioEngine: ObservableObject {
         installWorkspaceActivationObserver()
         startProcessMonitorTimer()
 
-        // Immediately refresh apps whenever the shelf or expanded surface opens
+        // Immediately refresh apps whenever the shelf or expanded surface opens,
+        // and auto-close any open inline Equalizer as soon as the notch collapses.
         host.shelf.didChange
             .sink { [weak self] _ in
                 guard let self else { return }
                 if self.host?.shelf.isExpanded == true {
                     self.scheduleRefreshAudioApps(immediate: true)
+                } else if self.host?.notchSurface.expandedState.current == nil {
+                    self.closeEqualizerIfOpen()
                 }
             }
             .store(in: &cancellables)
@@ -275,6 +449,8 @@ public final class DropletAudioEngine: ObservableObject {
                 guard let self else { return }
                 if self.host?.notchSurface.expandedState.current != nil {
                     self.scheduleRefreshAudioApps(immediate: true)
+                } else if self.host?.shelf.isExpanded != true {
+                    self.closeEqualizerIfOpen()
                 }
             }
             .store(in: &cancellables)
@@ -290,6 +466,25 @@ public final class DropletAudioEngine: ObservableObject {
 
     public func endObservingSurface() {
         visibleSurfaceCount = max(0, visibleSurfaceCount - 1)
+    }
+
+    public func beginObservingNotchSurface() {
+        visibleNotchSurfaceCount += 1
+        beginObservingSurface()
+    }
+
+    public func endObservingNotchSurface() {
+        visibleNotchSurfaceCount = max(0, visibleNotchSurfaceCount - 1)
+        endObservingSurface()
+        if visibleNotchSurfaceCount == 0 {
+            closeEqualizerIfOpen()
+        }
+    }
+
+    public func closeEqualizerIfOpen() {
+        if selectedEQAppID != nil {
+            selectedEQAppID = nil
+        }
     }
 
     #if DEBUG
@@ -467,11 +662,19 @@ public final class DropletAudioEngine: ObservableObject {
         let name = outputDevices.first(where: { $0.uid == deviceUID })?.name ?? deviceUID
         host?.feedback.play(.success)
         presentSharedAudioHUD(
-            symbol: "globe",
-            symbolColor: .accentColor,
-            trailingText: "Global",
-            trailingColor: .white,
-            key: "global-\(deviceUID)",
+            state: AudioHUDState(
+                symbol: "globe",
+                symbolColor: .white,
+                compactTrailingText: "Global",
+                compactTrailingColor: .white,
+                expandedTopText: "Global Volume",
+                expandedTopColor: Color.white.opacity(0.55),
+                expandedTopEmphasized: false,
+                expandedBottomText: name,
+                expandedBottomColor: .white,
+                expandedBottomEmphasized: true,
+                key: "global-\(deviceUID)"
+            ),
             accessibilityLabel: "Global Volume set to \(name)"
         )
     }
@@ -607,14 +810,7 @@ public final class DropletAudioEngine: ObservableObject {
         }
 
         host?.feedback.play(.tick)
-        presentSharedAudioHUD(
-            symbol: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-            symbolColor: muted ? Color(red: 1.0, green: 0.34, blue: 0.34) : .white,
-            trailingText: muted ? "Muted" : "On",
-            trailingColor: muted ? Color(red: 1.0, green: 0.42, blue: 0.42) : .white,
-            key: muted ? "mute-on" : "mute-off",
-            accessibilityLabel: muted ? "Global Mute on" : "Global Mute off"
-        )
+        presentAudioMuteHUD(muted: muted)
     }
 
     public func toggleMicMute() {
@@ -631,20 +827,56 @@ public final class DropletAudioEngine: ObservableObject {
         }
 
         host?.feedback.play(.tick)
-        presentSharedAudioHUD(
-            symbol: muted ? "mic.slash.fill" : "mic.fill",
-            symbolColor: muted ? Color(red: 1.0, green: 0.34, blue: 0.34) : .white,
-            trailingText: muted ? "Muted" : "On",
-            trailingColor: muted ? Color(red: 1.0, green: 0.42, blue: 0.42) : .white,
-            key: muted ? "mic-mute-on" : "mic-mute-off",
-            accessibilityLabel: muted ? "Microphone muted" : "Microphone on"
-        )
+        presentMicMuteHUD(muted: muted)
+    }
+
+    /// Preview any Live Activity state directly in the notch from the custom Live Activity Settings page.
+    public func previewLiveActivityHUD(_ kind: LiveActivityPreviewKind) {
+        let wasSuppressed = suppressHUD
+        suppressHUD = false
+        defer { suppressHUD = wasSuppressed }
+
+        switch kind {
+        case .audioMuted:
+            presentAudioMuteHUD(muted: true, forcePresent: true)
+        case .audioUnmuted:
+            presentAudioMuteHUD(muted: false, forcePresent: true)
+        case .micMuted:
+            presentMicMuteHUD(muted: true, forcePresent: true)
+        case .micUnmuted:
+            presentMicMuteHUD(muted: false, forcePresent: true)
+        case .boostOn:
+            presentBoostHUD(enabled: true, forcePresent: true)
+        case .boostOff:
+            presentBoostHUD(enabled: false, forcePresent: true)
+        }
     }
 
     /// Ensures a live CoreAudio process tap is active for `pid` so real-time FFT waveform data flows.
     public func ensureSpectrumTap(for pid: pid_t) {
         guard let app = apps.first(where: { $0.id == pid }) else { return }
         _ = ensureTapIfNeeded(for: app, forceForSpectrum: true)
+    }
+
+    /// Copies the current temporary waveform sensitivity tuner settings to the system clipboard.
+    public func copyWaveformSensitivityToClipboard() {
+        let text = waveformSensitivity.formattedSummaryForClipboard()
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        host?.feedback.play(.success)
+    }
+
+    /// Resets global and per-band waveform sensitivity back to flat 1.00x defaults.
+    public func resetWaveformSensitivity() {
+        waveformSensitivity = .default
+        host?.feedback.play(.tick)
+    }
+
+    private func syncWaveformSensitivityToTaps() {
+        for tap in taps.values {
+            tap.updateWaveformSensitivity(waveformSensitivity)
+        }
     }
 
     /// Diagnostics helper for MCP live inspection of tap & FFT health.
@@ -1187,6 +1419,7 @@ public final class DropletAudioEngine: ObservableObject {
         tap.gain = Float(effectiveGain(for: app))
         tap.isMuted = isGlobalMuted || app.isMuted
         tap.updateEQ(app.eq)
+        tap.updateWaveformSensitivity(waveformSensitivity)
 
         do {
             try tap.activate()
@@ -1203,7 +1436,7 @@ public final class DropletAudioEngine: ObservableObject {
 
     private func rerouteTap(for app: DropletAudioApp, to targetUID: String) {
         guard let tap = taps[app.id] else { return }
-        let forceSpectrum = (isEQMode && selectedEQAppID == app.id)
+        let forceSpectrum = (selectedEQAppID == app.id || previewSpectrumAppID == app.id)
         if !needsTapProcessing(for: app, targetUID: targetUID, forceForSpectrum: forceSpectrum) {
             tap.invalidate()
             taps.removeValue(forKey: app.id)
@@ -1641,7 +1874,7 @@ public final class DropletAudioEngine: ObservableObject {
                     rerouteTap(for: app, to: expectedTargetUID)
                 }
             }
-            let forceSpectrum = (isEQMode && selectedEQAppID == pid)
+            let forceSpectrum = (selectedEQAppID == pid || previewSpectrumAppID == pid)
             _ = ensureTapIfNeeded(for: app, forceForSpectrum: forceSpectrum)
         }
 
@@ -1763,6 +1996,9 @@ public final class DropletAudioEngine: ObservableObject {
 
         if let eqPID = selectedEQAppID, !nextApps.contains(where: { $0.id == eqPID }) {
             selectedEQAppID = nil
+        }
+        if let previewPID = previewSpectrumAppID, !nextApps.contains(where: { $0.id == previewPID }) {
+            previewSpectrumAppID = nextApps.first?.id
         }
     }
 
@@ -2099,8 +2335,10 @@ public final class DropletAudioEngine: ObservableObject {
     }
 
     private func syncDeviceVolumeListeners() {
-        let currentIDs = Set(outputDevices.map(\.deviceID))
-        for devID in Set(volumeListenerBlocks.keys).subtracting(currentIDs) {
+        let currentOutputIDs = Set(outputDevices.map(\.deviceID))
+        let currentInputIDs = Set(inputDevices.map(\.deviceID))
+
+        for devID in Set(volumeListenerBlocks.keys).subtracting(currentOutputIDs) {
             if let block = volumeListenerBlocks.removeValue(forKey: devID) {
                 var addr = AudioObjectPropertyAddress(
                     mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
@@ -2110,19 +2348,74 @@ public final class DropletAudioEngine: ObservableObject {
                 AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
             }
         }
-        for dev in outputDevices where volumeListenerBlocks[dev.deviceID] == nil {
+        for devID in Set(outputMuteListenerBlocks.keys).subtracting(currentOutputIDs) {
+            if let block = outputMuteListenerBlocks.removeValue(forKey: devID) {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyMute,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+            }
+        }
+        for devID in Set(inputMuteListenerBlocks.keys).subtracting(currentInputIDs) {
+            if let block = inputMuteListenerBlocks.removeValue(forKey: devID) {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyMute,
+                    mScope: kAudioDevicePropertyScopeInput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+            }
+        }
+
+        for dev in outputDevices {
+            let devID = dev.deviceID
+            if volumeListenerBlocks[devID] == nil {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                if AudioObjectHasProperty(devID, &addr) {
+                    let block = Self.makePropertyListener { [weak self] in
+                        self?.syncVolumeFromHardware(deviceID: devID)
+                    }
+                    if AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block) == noErr {
+                        volumeListenerBlocks[devID] = block
+                    }
+                }
+            }
+            if outputMuteListenerBlocks[devID] == nil {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyMute,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                if AudioObjectHasProperty(devID, &addr) {
+                    let block = Self.makePropertyListener { [weak self] in
+                        self?.syncMuteFromHardware(deviceID: devID, isInput: false)
+                    }
+                    if AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block) == noErr {
+                        outputMuteListenerBlocks[devID] = block
+                    }
+                }
+            }
+        }
+
+        for dev in inputDevices where inputMuteListenerBlocks[dev.deviceID] == nil {
+            let devID = dev.deviceID
             var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-                mScope: kAudioDevicePropertyScopeOutput,
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeInput,
                 mElement: kAudioObjectPropertyElementMain
             )
-            guard AudioObjectHasProperty(dev.deviceID, &addr) else { continue }
-            let devID = dev.deviceID
+            guard AudioObjectHasProperty(devID, &addr) else { continue }
             let block = Self.makePropertyListener { [weak self] in
-                self?.syncVolumeFromHardware(deviceID: devID)
+                self?.syncMuteFromHardware(deviceID: devID, isInput: true)
             }
             if AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block) == noErr {
-                volumeListenerBlocks[devID] = block
+                inputMuteListenerBlocks[devID] = block
             }
         }
     }
@@ -2137,6 +2430,56 @@ public final class DropletAudioEngine: ObservableObject {
             AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
         }
         volumeListenerBlocks.removeAll()
+
+        for (devID, block) in outputMuteListenerBlocks {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+        }
+        outputMuteListenerBlocks.removeAll()
+
+        for (devID, block) in inputMuteListenerBlocks {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+        }
+        inputMuteListenerBlocks.removeAll()
+    }
+
+    private func syncMuteFromHardware(deviceID: AudioDeviceID, isInput: Bool) {
+        if isInput {
+            guard let idx = inputDevices.firstIndex(where: { $0.deviceID == deviceID }) else { return }
+            let uid = inputDevices[idx].uid
+            if draggingDeviceUID == uid { return }
+            let muted = readHardwareMute(deviceID: deviceID, isInput: true)
+            if inputDevices[idx].isMuted != muted {
+                inputDevices[idx].isMuted = muted
+            }
+            if uid == activeInputUID && isMicMuted != muted {
+                isMicMuted = muted
+            }
+            return
+        }
+
+        guard let idx = outputDevices.firstIndex(where: { $0.deviceID == deviceID }) else { return }
+        let uid = outputDevices[idx].uid
+        if draggingDeviceUID == uid { return }
+        let muted = readHardwareMute(deviceID: deviceID, isInput: false)
+        if outputDevices[idx].isMuted != muted {
+            outputDevices[idx].isMuted = muted
+        }
+        if (uid == activeOutputUID || uid == resolvedGlobalMasterUID) && isGlobalMuted != muted {
+            isGlobalMuted = muted
+            for app in apps {
+                taps[app.id]?.isMuted = muted || app.isMuted
+            }
+        }
     }
 
     private func syncVolumeFromHardware(deviceID: AudioDeviceID) {
@@ -2194,6 +2537,11 @@ public final class DropletAudioEngine: ObservableObject {
         savedAppEQ = prefs.value(forKey: PrefKey.appEQ, default: [:])
         defaultEQPreset = prefs.value(forKey: PrefKey.defaultPreset, default: .flat)
         softLimiterEnabled = prefs.value(forKey: PrefKey.softLimiter, default: true)
+        liveActivityEnabled = prefs.value(forKey: PrefKey.liveActivityEnabled, default: true)
+        liveActivityStyle = prefs.value(forKey: PrefKey.liveActivityStyle, default: .compact)
+        showPersistentMuteBesideNotch = prefs.value(forKey: PrefKey.liveActivityPersistentMute, default: true)
+        sliderBarAnimationSpeed = prefs.value(forKey: PrefKey.sliderBarAnimationSpeed, default: .human)
+        waveformSensitivity = prefs.value(forKey: PrefKey.waveformSensitivity, default: .default)
     }
 
     private func persistPreferences() {
@@ -2225,43 +2573,127 @@ public final class DropletAudioEngine: ObservableObject {
         prefs.setValue(savedAppEQ, forKey: PrefKey.appEQ)
         prefs.setValue(defaultEQPreset, forKey: PrefKey.defaultPreset)
         prefs.setValue(softLimiterEnabled, forKey: PrefKey.softLimiter)
+        prefs.setValue(liveActivityEnabled, forKey: PrefKey.liveActivityEnabled)
+        prefs.setValue(liveActivityStyle, forKey: PrefKey.liveActivityStyle)
+        prefs.setValue(showPersistentMuteBesideNotch, forKey: PrefKey.liveActivityPersistentMute)
+        prefs.setValue(sliderBarAnimationSpeed, forKey: PrefKey.sliderBarAnimationSpeed)
+        prefs.setValue(waveformSensitivity, forKey: PrefKey.waveformSensitivity)
     }
 
-    /// Uses ONE shared HUD id (`aac.audio-state`) with live observed strip wing views so transitions
-    /// between Boost On/Off, Mute On/Off, and Boost <-> Mute morph smoothly in place on Droppy's spring
-    /// without ever queueing, clipping, or popping out.
+    private func presentAudioMuteHUD(muted: Bool, forcePresent: Bool = false) {
+        let outputName = activeOutputDisplayName
+        let state = AudioHUDState(
+            symbol: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+            symbolColor: muted ? Self.muteCoral : .white,
+            compactTrailingText: muted ? "Muted" : "Unmuted",
+            compactTrailingColor: muted ? Self.muteCoral : .white,
+            expandedTopText: muted ? "Muted" : "Unmuted",
+            expandedTopColor: muted ? .white : Color.white.opacity(0.55),
+            expandedTopEmphasized: muted,
+            expandedBottomText: muted ? outputName : "All Audio",
+            expandedBottomColor: muted ? Self.muteCoral : .white,
+            expandedBottomEmphasized: !muted,
+            key: muted ? "audio-muted" : "audio-unmuted"
+        )
+        presentSharedAudioHUD(
+            state: state,
+            accessibilityLabel: muted ? "\(outputName) muted" : "All audio unmuted",
+            forcePresent: forcePresent
+        )
+    }
+
+    private func presentMicMuteHUD(muted: Bool, forcePresent: Bool = false) {
+        let inputName = activeInputDisplayName
+        let state = AudioHUDState(
+            symbol: muted ? "mic.slash.fill" : "mic.fill",
+            symbolColor: muted ? Self.muteCoral : .white,
+            compactTrailingText: muted ? "Muted" : "Unmuted",
+            compactTrailingColor: muted ? Self.muteCoral : .white,
+            expandedTopText: muted ? "Muted" : "Unmuted",
+            expandedTopColor: muted ? .white : Color.white.opacity(0.55),
+            expandedTopEmphasized: muted,
+            expandedBottomText: inputName,
+            expandedBottomColor: muted ? Self.muteCoral : .white,
+            expandedBottomEmphasized: !muted,
+            key: muted ? "mic-muted" : "mic-unmuted"
+        )
+        presentSharedAudioHUD(
+            state: state,
+            accessibilityLabel: muted ? "\(inputName) muted" : "\(inputName) unmuted",
+            forcePresent: forcePresent
+        )
+    }
+
+    private func presentBoostHUD(enabled: Bool, forcePresent: Bool = false) {
+        let state = AudioHUDState(
+            symbol: enabled ? "bolt.fill" : "bolt.slash.fill",
+            symbolColor: enabled ? Self.boostAmber : .white,
+            compactTrailingText: enabled ? "Boost On" : "Boost Off",
+            compactTrailingColor: enabled ? Self.boostAmber : Color.white.opacity(0.80),
+            expandedTopText: enabled ? "Boost On" : "Boost Off",
+            expandedTopColor: enabled ? .white : Color.white.opacity(0.55),
+            expandedTopEmphasized: enabled,
+            expandedBottomText: enabled ? "200% Max Volume" : "Standard 100%",
+            expandedBottomColor: enabled ? Self.boostAmber : .white,
+            expandedBottomEmphasized: !enabled,
+            key: enabled ? "boost-on" : "boost-off"
+        )
+        presentSharedAudioHUD(
+            state: state,
+            accessibilityLabel: enabled ? "Boost Mode on, 200 percent" : "Boost Mode off, 100 percent",
+            forcePresent: forcePresent
+        )
+    }
+
+    /// Uses ONE shared HUD id (`aac.audio-state`) with live observed views so transitions between
+    /// Audio Mute, Mic Mute, Boost On/Off, and Global Master morph smoothly in place in either
+    /// Compact (wraps tightly around notch) or Expanded (sits cleanly below notch) style.
     private func presentSharedAudioHUD(
-        symbol: String,
-        symbolColor: Color,
-        trailingText: String,
-        trailingColor: Color,
-        key: String,
-        accessibilityLabel: String
+        state nextState: AudioHUDState,
+        accessibilityLabel: String,
+        forcePresent: Bool = false
     ) {
         guard !suppressHUD, let host else { return }
-        let nextState = AudioHUDState(
-            symbol: symbol,
-            symbolColor: symbolColor,
-            trailingText: trailingText,
-            trailingColor: trailingColor,
-            key: key
-        )
+        guard forcePresent || liveActivityEnabled else { return }
+
         withAnimation(DroppyAnimation.state) {
             hudState = nextState
         }
 
         let engineRef = self
-        let request = DropletHUDRequest(
-            id: "aac.audio-state",
-            duration: 1.6,
-            priority: .high,
-            accessibilityLabel: accessibilityLabel
-        ) {
-            AudioHUDLeadingWing(engine: engineRef)
-        } trailing: {
-            AudioHUDTrailingWing(engine: engineRef)
+        switch liveActivityStyle {
+        case .compact:
+            let request = DropletHUDRequest(
+                id: "aac.audio-state",
+                duration: 1.6,
+                priority: .high,
+                accessibilityLabel: accessibilityLabel
+            ) {
+                AudioHUDLeadingWing(engine: engineRef)
+            } trailing: {
+                AudioHUDTrailingWing(engine: engineRef)
+            }
+            host.hud.present(request)
+
+        case .expanded:
+            let request = DropletHUDRequest(
+                id: "aac.audio-state",
+                duration: 1.9,
+                priority: .high,
+                accessibilityLabel: accessibilityLabel,
+                isExpanded: true,
+                expandedContentHeight: DroppyLiveActivityMetrics.cardContentHeight
+            ) {
+                HStack(spacing: DroppyLiveActivityMetrics.contentSpacing) {
+                    AudioHUDLeadingWing(engine: engineRef)
+                    Spacer(minLength: 0)
+                    AudioHUDTrailingWing(engine: engineRef)
+                }
+            } expanded: {
+                AudioHUDExpandedCard(engine: engineRef)
+            }
+            host.hud.present(request)
         }
-        host.hud.present(request)
     }
 
     private static func isInternalVirtualDeviceUID(_ uid: String) -> Bool {

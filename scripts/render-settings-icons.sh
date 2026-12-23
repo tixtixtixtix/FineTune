@@ -18,7 +18,7 @@ fi
 
 mkdir -p "$DROPLET_ICONS_DIR"
 
-PANES=(General OutputPerApp PreferredDevices EqualizerBoost Shortcuts About)
+PANES=(General OutputPerApp PreferredDevices EqualizerBoost LiveActivity Shortcuts About)
 
 for pane in "${PANES[@]}"; do
     icon_doc="$ICONS_SRC/${pane}.icon"

@@ -45,6 +45,12 @@ private final class DropletTapRenderState: @unchecked Sendable {
     private let binStarts: UnsafeMutablePointer<Int>
     private let binEnds: UnsafeMutablePointer<Int>
     private let barWeights: UnsafeMutablePointer<Float>
+    private let sensitivityMultipliers: UnsafeMutablePointer<Float>
+    private let lowMidNoiseWeights: UnsafeMutablePointer<Float>
+    private let barNoiseState: UnsafeMutablePointer<Float>
+
+    var lowMidNoiseAmount: Float = 0.0
+    private var noiseSeed: UInt32 = 0x6D2B_79F5
 
     private var ringWriteIndex: Int = 0
     private var samplesSinceFFT: Int = 0
@@ -65,6 +71,9 @@ private final class DropletTapRenderState: @unchecked Sendable {
         self.binStarts = .allocate(capacity: Self.barCount)
         self.binEnds = .allocate(capacity: Self.barCount)
         self.barWeights = .allocate(capacity: Self.barCount)
+        self.sensitivityMultipliers = .allocate(capacity: Self.barCount)
+        self.lowMidNoiseWeights = .allocate(capacity: Self.barCount)
+        self.barNoiseState = .allocate(capacity: Self.barCount)
 
         ringBuffer.initialize(repeating: 0, count: Self.fftSize)
         window.initialize(repeating: 0, count: Self.fftSize)
@@ -76,6 +85,23 @@ private final class DropletTapRenderState: @unchecked Sendable {
         binStarts.initialize(repeating: 1, count: Self.barCount)
         binEnds.initialize(repeating: 1, count: Self.barCount)
         barWeights.initialize(repeating: 1, count: Self.barCount)
+        sensitivityMultipliers.initialize(repeating: 1.0, count: Self.barCount)
+        lowMidNoiseWeights.initialize(repeating: 0.0, count: Self.barCount)
+        barNoiseState.initialize(repeating: 0.0, count: Self.barCount)
+
+        // Precompute smooth Low / Low-Mid noise envelope (full across Low + Low-Mid, cosine fade into Mid)
+        let denom = Float(max(Self.barCount - 1, 1))
+        for bar in 0..<Self.barCount {
+            let t = Float(bar) / denom
+            if t <= 0.36 {
+                lowMidNoiseWeights[bar] = 1.0
+            } else if t < 0.54 {
+                let f = (t - 0.36) / (0.54 - 0.36)
+                lowMidNoiseWeights[bar] = (1.0 + cos(f * .pi)) * 0.5
+            } else {
+                lowMidNoiseWeights[bar] = 0.0
+            }
+        }
 
         vDSP_hann_window(window, vDSP_Length(Self.fftSize), Int32(vDSP_HANN_NORM))
         recomputeLogBins(for: sampleRate)
@@ -95,6 +121,31 @@ private final class DropletTapRenderState: @unchecked Sendable {
         binStarts.deallocate()
         binEnds.deallocate()
         barWeights.deallocate()
+        sensitivityMultipliers.deallocate()
+        lowMidNoiseWeights.deallocate()
+        barNoiseState.deallocate()
+    }
+
+    @inline(__always)
+    private func nextUnitRandomSigned() -> Float {
+        var x = noiseSeed
+        x ^= x << 13
+        x ^= x >> 17
+        x ^= x << 5
+        noiseSeed = x
+        // Map UInt32 uniformly into [-1.0, +1.0] without allocation
+        let unit = Float(x & 0x00FF_FFFF) / Float(0x00FF_FFFF)
+        return unit * 2.0 - 1.0
+    }
+
+    /// Lock-free RT-safe update of the 52 per-bar waveform sensitivity multipliers + low/low-mid noise.
+    func updateSensitivityMultipliers(_ values: [Float], lowMidNoise: Float) {
+        let count = min(values.count, Self.barCount)
+        for i in 0..<count {
+            let v = values[i]
+            sensitivityMultipliers[i] = v.isFinite ? max(v, 0.05) : 1.0
+        }
+        lowMidNoiseAmount = lowMidNoise.isFinite ? min(max(lowMidNoise, 0.0), 1.0) : 0.0
     }
 
     /// Recomputes logarithmic frequency-bin ranges (`45 Hz` -> `16 kHz`) across all 52 spectrum bars.
@@ -359,8 +410,22 @@ private final class DropletTapRenderState: @unchecked Sendable {
             let minDB: Float = -56.0
             let maxDB: Float = -10.0
             let normalized = min(max((db - minDB) / (maxDB - minDB), 0.0), 1.0)
-            // Smooth curve that preserves dynamic peaks into the top orange tips without pinning flat
-            let shaped = min(pow(normalized, 1.15) * 1.48, 1.0)
+            // Smooth curve scaled by live global/per-band waveform sensitivity (silence stays 0.0)
+            let sensitivity = sensitivityMultipliers[bar]
+            var shaped = min(pow(normalized, 1.15) * 1.48 * sensitivity, 1.0)
+
+            // Organic per-bar random height/size variation in Low & Low-Mid to break up FFT bin banding
+            let zoneWeight = lowMidNoiseWeights[bar]
+            let noiseAmt = lowMidNoiseAmount * zoneWeight
+            if noiseAmt > 0.001 && shaped > 0.01 {
+                let targetNoise = nextUnitRandomSigned()
+                let smoothNoise = barNoiseState[bar] * 0.72 + targetNoise * 0.28
+                barNoiseState[bar] = smoothNoise
+                let sizeMultiplier = max(0.15, 1.0 + smoothNoise * noiseAmt * 0.75)
+                shaped = min(shaped * sizeMultiplier, 1.0)
+            } else {
+                barNoiseState[bar] *= 0.80
+            }
 
             let prev = bandLevels[bar]
             let smoothed: Float
@@ -430,6 +495,13 @@ final class DropletCoreAudioTap {
 
     func updateEQ(_ eq: DropletThreeBandEQ) {
         renderState.eqProcessor.updateEQ(eq)
+    }
+
+    func updateWaveformSensitivity(_ config: DropletWaveformSensitivityConfig) {
+        renderState.updateSensitivityMultipliers(
+            config.barMultipliers(count: DropletTapRenderState.barCount),
+            lowMidNoise: Float(config.lowMidNoise)
+        )
     }
 
     func activate() throws {

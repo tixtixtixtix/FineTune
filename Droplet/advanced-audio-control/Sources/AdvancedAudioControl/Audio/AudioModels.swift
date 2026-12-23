@@ -372,3 +372,126 @@ public enum DropletPreferredDeviceResolver: Sendable {
         return next
     }
 }
+
+// MARK: - Temporary EQ Live Waveform Sensitivity Tuner Config
+
+public struct DropletWaveformSensitivityConfig: Equatable, Codable, Sendable {
+    public static let globalRange: ClosedRange<Double> = 0.25...4.0
+    public static let bandRange: ClosedRange<Double> = 0.20...3.5
+    public static let noiseRange: ClosedRange<Double> = 0.0...1.0
+
+    /// When true, applies `globalSensitivity` uniformly across all 52 spectrum bars.
+    /// When false, shapes each frequency zone via the 5-band sensitivity equalizer * `globalSensitivity`.
+    public var useGlobalOnly: Bool
+    public var globalSensitivity: Double
+    public var lowSensitivity: Double      // ~45–160 Hz
+    public var lowMidSensitivity: Double   // ~160–500 Hz
+    public var midSensitivity: Double      // ~500–1.6 kHz
+    public var highMidSensitivity: Double  // ~1.6–5 kHz
+    public var highSensitivity: Double     // ~5–16 kHz
+    /// Organic per-bar random height/size variation in the Low & Low-Mid section (`0.0...1.0`)
+    /// to break up coarse low-frequency FFT bin banding without moving bar positions or lifting silence.
+    public var lowMidNoise: Double
+
+    public static let `default` = DropletWaveformSensitivityConfig(
+        useGlobalOnly: true,
+        globalSensitivity: 1.0,
+        lowSensitivity: 1.0,
+        lowMidSensitivity: 1.0,
+        midSensitivity: 1.0,
+        highMidSensitivity: 1.0,
+        highSensitivity: 1.0,
+        lowMidNoise: 0.0
+    )
+
+    public init(
+        useGlobalOnly: Bool = true,
+        globalSensitivity: Double = 1.0,
+        lowSensitivity: Double = 1.0,
+        lowMidSensitivity: Double = 1.0,
+        midSensitivity: Double = 1.0,
+        highMidSensitivity: Double = 1.0,
+        highSensitivity: Double = 1.0,
+        lowMidNoise: Double = 0.0
+    ) {
+        self.useGlobalOnly = useGlobalOnly
+        self.globalSensitivity = Self.clamp(globalSensitivity, to: Self.globalRange)
+        self.lowSensitivity = Self.clamp(lowSensitivity, to: Self.bandRange)
+        self.lowMidSensitivity = Self.clamp(lowMidSensitivity, to: Self.bandRange)
+        self.midSensitivity = Self.clamp(midSensitivity, to: Self.bandRange)
+        self.highMidSensitivity = Self.clamp(highMidSensitivity, to: Self.bandRange)
+        self.highSensitivity = Self.clamp(highSensitivity, to: Self.bandRange)
+        self.lowMidNoise = Self.clamp(lowMidNoise, to: Self.noiseRange)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            useGlobalOnly: try c.decodeIfPresent(Bool.self, forKey: .useGlobalOnly) ?? true,
+            globalSensitivity: try c.decodeIfPresent(Double.self, forKey: .globalSensitivity) ?? 1.0,
+            lowSensitivity: try c.decodeIfPresent(Double.self, forKey: .lowSensitivity) ?? 1.0,
+            lowMidSensitivity: try c.decodeIfPresent(Double.self, forKey: .lowMidSensitivity) ?? 1.0,
+            midSensitivity: try c.decodeIfPresent(Double.self, forKey: .midSensitivity) ?? 1.0,
+            highMidSensitivity: try c.decodeIfPresent(Double.self, forKey: .highMidSensitivity) ?? 1.0,
+            highSensitivity: try c.decodeIfPresent(Double.self, forKey: .highSensitivity) ?? 1.0,
+            lowMidNoise: try c.decodeIfPresent(Double.self, forKey: .lowMidNoise) ?? 0.0
+        )
+    }
+
+    public static func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {
+        guard value.isFinite else { return 1.0 }
+        return min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    /// Computes smooth per-bar multipliers across all 52 logarithmic FFT bars (zero harsh steps between zones).
+    public func barMultipliers(count: Int = DropletThreeBandEQ.spectrumBarCount) -> [Float] {
+        let g = Self.clamp(globalSensitivity, to: Self.globalRange)
+        guard !useGlobalOnly else {
+            return Array(repeating: Float(g), count: count)
+        }
+        let anchors: [(Double, Double)] = [
+            (0.00, Self.clamp(lowSensitivity, to: Self.bandRange)),
+            (0.25, Self.clamp(lowMidSensitivity, to: Self.bandRange)),
+            (0.50, Self.clamp(midSensitivity, to: Self.bandRange)),
+            (0.75, Self.clamp(highMidSensitivity, to: Self.bandRange)),
+            (1.00, Self.clamp(highSensitivity, to: Self.bandRange))
+        ]
+        let denom = Double(max(count - 1, 1))
+        var out = [Float](repeating: Float(g), count: count)
+        for i in 0..<count {
+            let t = Double(i) / denom
+            let scaled = t * Double(anchors.count - 1)
+            let idx = min(Int(floor(scaled)), anchors.count - 2)
+            let frac = scaled - Double(idx)
+            // Cosine smoothstep interpolation for organic frequency-band transitions
+            let smoothFrac = (1.0 - cos(frac * .pi)) * 0.5
+            let bandMult = anchors[idx].1 + (anchors[idx + 1].1 - anchors[idx].1) * smoothFrac
+            out[i] = Float(g * bandMult)
+        }
+        return out
+    }
+
+    /// Clean clipboard payload for testing & sharing tuned waveform sensitivity values.
+    public func formattedSummaryForClipboard() -> String {
+        let mode = useGlobalOnly ? "Global Only" : "Custom Per-Band EQ"
+        let g = String(format: "%.2f", globalSensitivity)
+        let lo = String(format: "%.2f", lowSensitivity)
+        let lm = String(format: "%.2f", lowMidSensitivity)
+        let m = String(format: "%.2f", midSensitivity)
+        let hm = String(format: "%.2f", highMidSensitivity)
+        let hi = String(format: "%.2f", highSensitivity)
+        let noise = String(format: "%.2f", lowMidNoise)
+        return """
+        Waveform Sensitivity Test Settings:
+        - Mode: \(mode)
+        - Global Sensitivity: \(g)x
+        - Low (45–160 Hz): \(lo)x
+        - Low-Mid (160–500 Hz): \(lm)x
+        - Mid (500–1.6 kHz): \(m)x
+        - High-Mid (1.6–5 kHz): \(hm)x
+        - High (5–16 kHz): \(hi)x
+        - Low / Low-Mid Noise (Height): \(noise) (\(Int((lowMidNoise * 100).rounded()))%)
+        JSON: {"useGlobalOnly":\(useGlobalOnly),"global":\(g),"low":\(lo),"lowMid":\(lm),"mid":\(m),"highMid":\(hm),"high":\(hi),"lowMidNoise":\(noise)}
+        """
+    }
+}

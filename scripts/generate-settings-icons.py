@@ -201,6 +201,24 @@ def shortcuts_svgs() -> dict[str, str]:
     }
 
 
+def live_activity_svgs() -> dict[str, str]:
+    # Dynamic Island / notch live-activity pill (back) + live acoustic waveform pulse bars (front)
+    island_pill = (
+        '  <rect x="148" y="344" width="728" height="336" rx="168" fill="#FFFFFF"/>'
+    )
+    pulse_bars = (
+        '  <rect x="272" y="456" width="56" height="112" rx="28" fill="#FFFFFF"/>\n'
+        '  <rect x="372" y="396" width="56" height="232" rx="28" fill="#FFFFFF"/>\n'
+        '  <rect x="484" y="432" width="56" height="160" rx="28" fill="#FFFFFF"/>\n'
+        '  <rect x="596" y="380" width="56" height="264" rx="28" fill="#FFFFFF"/>\n'
+        '  <rect x="696" y="468" width="56" height="88" rx="28" fill="#FFFFFF"/>'
+    )
+    return {
+        "live-pulse.svg": svg_doc(pulse_bars),
+        "live-pill.svg": svg_doc(island_pill),
+    }
+
+
 def about_svgs() -> dict[str, str]:
     # Clean Apple Info badge: front "i" stem+dot over a bold circular glass disc
     info_glyph = (
@@ -249,6 +267,14 @@ PANES = [
         [
             make_group("EQKnobs", "eq-knobs.svg", "#F5F7FB", "#D8CCF8", translucency=0.24),
             make_group("EQTracks", "eq-tracks.svg", "#C4A8FF", "#7652FF", translucency=0.44),
+        ],
+    ),
+    (
+        "LiveActivity",
+        live_activity_svgs,
+        [
+            make_group("LivePulse", "live-pulse.svg", "#FFFFFF", "#FFD2D2", translucency=0.22),
+            make_group("LivePill", "live-pill.svg", "#FF6B6B", "#FF3B30", translucency=0.42),
         ],
     ),
     (
