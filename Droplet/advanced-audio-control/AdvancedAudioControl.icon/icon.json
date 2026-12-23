@@ -1,0 +1,232 @@
+{
+  "features" : [
+    "refractivity"
+  ],
+  "fill" : {
+    "automatic-gradient" : "display-p3:0.04749,0.04749,0.04749,1.00000"
+  },
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "value" : {
+                "solid" : "display-p3:0.93321,0.96783,0.95628,1.00000"
+              }
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "solid" : "display-p3:0.98457,1.00000,0.98520,1.00000"
+              }
+            }
+          ],
+          "image-name" : "Ellipse 8.svg",
+          "name" : "Ellipse 8",
+          "position" : {
+            "scale" : 1.33,
+            "translation-in-points" : [
+              -241,
+              -161.7517989999999
+            ]
+          }
+        }
+      ],
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.3
+      }
+    },
+    {
+      "blur-material" : 0.09,
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "dark",
+              "value" : {
+                "solid" : "display-p3:0.97376,0.99663,1.00000,1.00000"
+              }
+            },
+            {
+              "appearance" : "light",
+              "idiom" : "square",
+              "value" : {
+                "solid" : "display-p3:0.97376,0.99663,1.00000,1.00000"
+              }
+            }
+          ],
+          "image-name" : "Ellipse 8.svg",
+          "name" : "Ellipse 8",
+          "position" : {
+            "scale" : 1.33,
+            "translation-in-points" : [
+              13,
+              201
+            ]
+          }
+        },
+        {
+          "fill-specializations" : [
+            {
+              "value" : {
+                "solid" : "display-p3:0.93321,0.96783,0.95628,1.00000"
+              }
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "solid" : "display-p3:0.98457,1.00000,0.98520,1.00000"
+              }
+            }
+          ],
+          "image-name" : "Ellipse 8.svg",
+          "name" : "Ellipse 8",
+          "position" : {
+            "scale" : 1.33,
+            "translation-in-points" : [
+              278.710241,
+              -32.17708099999993
+            ]
+          }
+        },
+        {
+          "fill-specializations" : [
+            {
+              "value" : {
+                "solid" : "display-p3:0.91765,1.00000,0.39216,0.24000"
+              }
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "solid" : "display-p3:0.98457,1.00000,0.98520,1.00000"
+              }
+            }
+          ],
+          "image-name" : "Ellipse 8.svg",
+          "name" : "Ellipse 8",
+          "position" : {
+            "scale" : 2.24,
+            "translation-in-points" : [
+              -241,
+              -161.7517989999999
+            ]
+          }
+        }
+      ],
+      "refractivity" : {
+        "depth" : 0.0722265625,
+        "enabled" : true,
+        "strength" : 0.105546875
+      },
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.27
+      }
+    },
+    {
+      "layers" : [
+        {
+          "image-name" : "Vector 7 (Stroke).svg",
+          "name" : "Vector 7 (Stroke)",
+          "position" : {
+            "scale" : 1.11,
+            "translation-in-points" : [
+              12,
+              21.479649999999992
+            ]
+          }
+        },
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "dark",
+              "value" : {
+                "linear-gradient" : [
+                  "display-p3:0.85172,0.98422,0.48744,1.00000",
+                  "display-p3:0.12820,0.61494,1.00000,1.00000"
+                ],
+                "orientation" : {
+                  "start" : {
+                    "x" : 0.5,
+                    "y" : 1
+                  },
+                  "stop" : {
+                    "x" : 0.5,
+                    "y" : 0
+                  }
+                }
+              }
+            },
+            {
+              "appearance" : "light",
+              "idiom" : "square",
+              "value" : {
+                "linear-gradient" : [
+                  "display-p3:0.85172,0.98422,0.48744,1.00000",
+                  "display-p3:0.12820,0.61494,1.00000,1.00000"
+                ],
+                "orientation" : {
+                  "start" : {
+                    "x" : 0.5,
+                    "y" : 1
+                  },
+                  "stop" : {
+                    "x" : 0.5,
+                    "y" : 0
+                  }
+                }
+              }
+            }
+          ],
+          "image-name" : "Frame 182.svg",
+          "name" : "Frame 182",
+          "opacity" : 0.67,
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              -9,
+              0
+            ]
+          }
+        },
+        {
+          "glass" : false,
+          "image-name" : "Line.svg",
+          "name" : "Line",
+          "position" : {
+            "scale" : 1.22,
+            "translation-in-points" : [
+              12.869798999999944,
+              0.1817599999999402
+            ]
+          }
+        }
+      ],
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.3
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "circles" : [
+      "watchOS"
+    ],
+    "squares" : "shared"
+  }
+}

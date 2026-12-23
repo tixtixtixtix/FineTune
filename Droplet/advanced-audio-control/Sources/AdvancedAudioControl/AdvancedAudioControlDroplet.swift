@@ -172,15 +172,46 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
         return max(316, ceil(geometry.closedWidth + 132))
     }
 
-    public var widgetDescriptors: [ShelfWidgetDescriptor] {
+    /// Exact natural content height of `AudioControlMixerContent` so the notch chin hugs
+    /// the `Apps Slider` container with zero excess bottom margin and grows pill-by-pill as
+    /// audio apps appear, disappear, or expand their inline 3-band EQ.
+    private func exactMixerHeight(forWidth cardWidth: CGFloat, isWrapped: Bool) -> CGFloat {
         let activeDevices = engine.selectedControlTab == .output ? engine.outputDevices : engine.inputDevices
-        let deviceCount = min(max(activeDevices.count, 1), 4)
-        let appCount = max(engine.apps.count, 1)
-        let visibleApps = min(appCount, 5)
-        let devicesHeight = CGFloat(deviceCount) * 36 + CGFloat(max(deviceCount - 1, 0)) * 6
-        let appsHeight = CGFloat(visibleApps) * 36 + CGFloat(max(visibleApps - 1, 0)) * 7
-        let eqExtra: CGFloat = (engine.isEQMode && engine.selectedEQAppID != nil) ? 204 : 0
-        let soloHeight = min(max(34 + 10 + devicesHeight + 10 + 22 + 14 + appsHeight + eqExtra + 8, 180), 500)
+        let devicesHeight: CGFloat
+        if activeDevices.count > 4 {
+            devicesHeight = 96
+        } else {
+            let deviceCount = max(activeDevices.count, 1)
+            devicesHeight = CGFloat(deviceCount) * 36 + CGFloat(max(deviceCount - 1, 0)) * 6
+        }
+
+        let hasEQ = engine.isEQMode && engine.selectedEQAppID != nil
+        let eqCardWidth = max(cardWidth - 14, 240)
+        // InlineThreeBandEqualizerView: 10pt top + graph (width / 2.02) + 18pt labels + 10pt bottom + 7pt VStack gap
+        let eqBlockHeight: CGFloat = hasEQ ? (ceil(eqCardWidth / 2.02) + 45) : 0
+
+        let appCount = engine.apps.count
+        let scrollThreshold = hasEQ ? 3 : 5
+        let appsInnerHeight: CGFloat
+        if appCount == 0 {
+            appsInnerHeight = 36
+        } else if appCount > scrollThreshold {
+            appsInnerHeight = hasEQ ? 320 : 210
+        } else {
+            appsInnerHeight = CGFloat(appCount) * 36
+                + CGFloat(max(appCount - 1, 0)) * 7
+                + eqBlockHeight
+        }
+
+        // VStack(spacing: 8): header(34) + gap(8) + devices + gap(8) + Apps header(14+5) + card padding(14) + appsInner
+        let unwrappedPadding: CGFloat = isWrapped ? 0 : 16
+        return 34 + 8 + devicesHeight + 8 + 19 + 14 + appsInnerHeight + unwrappedPadding
+    }
+
+    public var widgetDescriptors: [ShelfWidgetDescriptor] {
+        let isWrapped = (host?.environment.notchGeometry.cutout ?? .notch) != .none
+        let width = skinnyExpandedWidth
+        let soloHeight = min(max(exactMixerHeight(forWidth: width, isWrapped: isWrapped), 148), 520)
 
         let totalSplitSliders = engine.outputDevices.count + engine.apps.count
         let splitHeight: CGFloat = {
@@ -196,8 +227,8 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
                 systemImage: "speaker.wave.2.fill",
                 layoutTraits: ShelfWidgetLayoutTraits(
                     single: ShelfWidgetModeSize(
-                        width: skinnyExpandedWidth,
-                        height: .fitting(range: soloHeight...500)
+                        width: width,
+                        height: .fitting(range: soloHeight...520)
                     ),
                     split: ShelfWidgetModeSize(
                         width: 240,
@@ -263,18 +294,12 @@ extension AdvancedAudioControlDroplet: ExpandedSurfaceHosting, ExpandedSurfacePr
 
     public func expandedSurfaceSize(_ id: ExpandedSurfaceID, fitting proposal: ExpandedSurfaceSizeProposal) -> CGSize? {
         guard id == Self.mixerExpandedSurfaceID else { return nil }
-        let deviceCount = min(max(engine.selectedControlTab == .output ? engine.outputDevices.count : engine.inputDevices.count, 1), 4)
-        let appCount = min(max(engine.apps.count, 1), 5)
-        let devicesHeight = CGFloat(deviceCount) * 36 + CGFloat(max(deviceCount - 1, 0)) * 6
-        let appsHeight = CGFloat(appCount) * 36 + CGFloat(max(appCount - 1, 0)) * 7
-        let eqExtraHeight: CGFloat = (engine.isEQMode && engine.selectedEQAppID != nil) ? 206 : 0
-
+        let isWrapped = (host?.environment.notchGeometry.cutout ?? .notch) != .none
         let desiredWidth = min(skinnyExpandedWidth, proposal.maximumSize.width)
-        let desiredHeight = min(
-            36 + 20 + devicesHeight + 36 + appsHeight + eqExtraHeight + 20,
-            proposal.maximumSize.height
-        )
-        return CGSize(width: desiredWidth, height: max(204, desiredHeight))
+        let effectiveCardWidth = max(desiredWidth, proposal.standardSize.width)
+        let naturalHeight = exactMixerHeight(forWidth: effectiveCardWidth, isWrapped: isWrapped)
+        let desiredHeight = min(max(148, naturalHeight), proposal.maximumSize.height)
+        return CGSize(width: desiredWidth, height: desiredHeight)
     }
 
     public func expandedSurfaceDidDismiss(

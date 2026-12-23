@@ -1108,7 +1108,7 @@ public final class DropletAudioEngine: ObservableObject {
 
     private func startProcessMonitorTimer() {
         processPollTimer?.invalidate()
-        processPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isActivated else { return }
                 let shelfOpen = self.host?.shelf.isExpanded == true || self.host?.notchSurface.expandedState.current != nil
@@ -1117,6 +1117,8 @@ public final class DropletAudioEngine: ObservableObject {
                 }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        processPollTimer = timer
     }
 
     // MARK: - Persistence via host.preferences
