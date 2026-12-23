@@ -362,6 +362,10 @@ private struct AudioControlMixerContent: View {
         engine.displayedApps(isPreview: isPreview)
     }
 
+    private var activeInputApps: [DropletInputApp] {
+        engine.displayedInputApps(isPreview: isPreview)
+    }
+
     private var controlDiameter: CGFloat {
         controlsPlacement == .bottomRightFloating
             ? layout.metrics.listRowControlSize
@@ -413,6 +417,8 @@ private struct AudioControlMixerContent: View {
                 deviceSelectorSection
                 if engine.selectedControlTab == .output {
                     appsSliderSection
+                } else {
+                    inputAppsSection
                 }
             }
             .id(engine.selectedControlTab)
@@ -692,6 +698,131 @@ private struct AudioControlMixerContent: View {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(Color.white.opacity(0.06))
             )
+        }
+    }
+
+    // MARK: 3b. Per-App Microphone Input Section (Mic Tab)
+
+    private var inputAppsNeedsScroll: Bool {
+        if controlsPlacement == .bottomRightFloating {
+            return false
+        }
+        return activeInputApps.count > 5
+    }
+
+    private var inputAppsViewportHeight: CGFloat {
+        210
+    }
+
+    private var inputAppsSection: some View {
+        let assignable = isPreview ? [] : engine.assignableRunningAppsForInput()
+        let availableInputs = engine.displayedDevices(for: .input, isPreview: isPreview)
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("App Inputs")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .padding(.leading, 4)
+
+                Spacer(minLength: 4)
+
+                if !assignable.isEmpty && !availableInputs.isEmpty {
+                    DroppyKitLiquidMenuButton(
+                        title: "Assign mic to app",
+                        attachment: .topTrailing,
+                        items: {
+                            let preferredMicUID = engine.activeInputUID.isEmpty
+                                ? availableInputs.first?.uid
+                                : engine.activeInputUID
+                            return assignable.map { candidate in
+                                DropletLiquidMenuItem(
+                                    title: candidate.name,
+                                    systemImage: "mic.fill",
+                                    action: {
+                                        engine.setAppInputRoute(
+                                            persistenceID: candidate.persistenceID,
+                                            appName: candidate.name,
+                                            deviceUID: preferredMicUID
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    ) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("App")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white.opacity(0.72))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.10))
+                        )
+                    }
+                    .help("Assign a microphone to any running app")
+                }
+            }
+
+            Group {
+                if activeInputApps.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.45))
+                        Text("No active apps — use + App to assign")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                } else if inputAppsNeedsScroll {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        inputAppRowsStack(availableInputs: availableInputs)
+                            .padding(.bottom, 16)
+                    }
+                    .frame(minHeight: inputAppsViewportHeight, maxHeight: inputAppsViewportHeight)
+                    .modifier(BottomScrollFadeModifier(fadeHeight: 28))
+                } else {
+                    inputAppRowsStack(availableInputs: availableInputs)
+                }
+            }
+            .padding(7)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.white.opacity(0.06))
+            )
+        }
+    }
+
+    private func inputAppRowsStack(availableInputs: [DropletAudioDevice]) -> some View {
+        VStack(spacing: 7) {
+            ForEach(activeInputApps) { app in
+                AppInputRoutePill(
+                    app: app,
+                    indicator: engine.inputIndicator(for: app),
+                    assignedDeviceLabel: app.assignedInputUID == nil
+                        ? "Default"
+                        : engine.inputDeviceDisplayName(for: app.assignedInputUID),
+                    inputDevices: availableInputs,
+                    defaultMicName: engine.inputDeviceDisplayName(
+                        for: engine.displayedActiveUID(for: .input, isPreview: isPreview)
+                    ),
+                    onAssignInput: { deviceUID in
+                        engine.setAppInputRoute(
+                            persistenceID: app.persistenceID,
+                            appName: app.name,
+                            deviceUID: deviceUID
+                        )
+                    }
+                )
+            }
         }
     }
 
@@ -1020,6 +1151,134 @@ private struct DeviceVolumeSliderPill: View {
                     systemImage: "slider.vertical.3",
                     beginsGroup: true,
                     action: onOpenExpanded
+                )
+            )
+        }
+        return items
+    }
+}
+
+// MARK: - Per-App Microphone Input Pill (Mic Tab)
+
+private struct AppInputRoutePill: View {
+    let app: DropletInputApp
+    let indicator: DropletAppInputIndicator
+    let assignedDeviceLabel: String
+    let inputDevices: [DropletAudioDevice]
+    let defaultMicName: String
+    let onAssignInput: (String?) -> Void
+
+    private var hasExplicitAssignment: Bool {
+        app.assignedInputUID != nil
+    }
+
+    private var compactDeviceLabel: String {
+        assignedDeviceLabel
+            .replacingOccurrences(of: " Microphone", with: " Mic")
+            .replacingOccurrences(of: " microphone", with: " mic")
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ZStack(alignment: .bottomTrailing) {
+                Image(nsImage: app.icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 22, height: 22)
+                    .clipShape(Circle())
+
+                if app.isCapturingInput {
+                    Circle()
+                        .fill(Color(red: 1.0, green: 0.58, blue: 0.08))
+                        .frame(width: 7, height: 7)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.black.opacity(0.85), lineWidth: 1.2)
+                        )
+                        .offset(x: 1, y: 1)
+                }
+            }
+
+            Text(app.name)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.95))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(1)
+
+            Spacer(minLength: 6)
+
+            DroppyKitLiquidMenuButton(
+                title: "Mic for \(app.name)",
+                attachment: .topTrailing,
+                items: { inputMenuItems }
+            ) {
+                HStack(spacing: 4) {
+                    Image(systemName: indicator.symbolName)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(
+                            hasExplicitAssignment
+                                ? Color.white.opacity(0.95)
+                                : Color.white.opacity(0.68)
+                        )
+                    Text(compactDeviceLabel)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(
+                            hasExplicitAssignment
+                                ? Color.white.opacity(0.95)
+                                : Color.white.opacity(0.72)
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(
+                            hasExplicitAssignment
+                                ? Color.white.opacity(0.20)
+                                : Color.white.opacity(0.10)
+                        )
+                )
+            }
+            .help("Assign microphone for \(app.name) — auto-switches system input while recording")
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 7)
+        .frame(height: 36)
+        .background(
+            Capsule(style: .continuous)
+                .fill(app.isCapturingInput ? Color.white.opacity(0.16) : Color.white.opacity(0.11))
+        )
+        .clipShape(Capsule(style: .continuous))
+        .contentShape(Capsule(style: .continuous))
+        .dropletContextMenu(app.name) {
+            inputMenuItems
+        }
+    }
+
+    private var inputMenuItems: [DropletLiquidMenuItem] {
+        var items: [DropletLiquidMenuItem] = [
+            DropletLiquidMenuItem(
+                title: "Follow Default (\(defaultMicName))",
+                systemImage: "globe",
+                isSelected: app.assignedInputUID == nil,
+                action: { onAssignInput(nil) }
+            )
+        ]
+        for (idx, device) in inputDevices.enumerated() {
+            items.append(
+                DropletLiquidMenuItem(
+                    title: device.name,
+                    systemImage: "mic.fill",
+                    isSelected: app.assignedInputUID == device.uid,
+                    beginsGroup: idx == 0,
+                    action: { onAssignInput(device.uid) }
                 )
             )
         }

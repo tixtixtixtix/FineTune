@@ -27,15 +27,21 @@
 
 <table>
   <tr>
-    <td align="center" width="33%">
+    <td align="center" width="50%">
       <img src="screenshots/mixer.png" alt="Expanded Notch Mixer" />
-      <br /><sub><strong>Notch Mixer &amp; Per-App Routing</strong></sub>
+      <br /><sub><strong>Notch Mixer &amp; Per-App Output Routing</strong></sub>
     </td>
-    <td align="center" width="33%">
+    <td align="center" width="50%">
+      <img src="screenshots/mic-inputs.png" alt="Mic Tab and Per-App Input Assignment" />
+      <br /><sub><strong>Mic Tab &amp; Per-App Microphone Assignment</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
       <img src="screenshots/boost.png" alt="200% Boost Mode" />
       <br /><sub><strong>200% Boost Mode</strong></sub>
     </td>
-    <td align="center" width="33%">
+    <td align="center" width="50%">
       <img src="screenshots/equalizer.png" alt="Inline 3-Band Equalizer" />
       <br /><sub><strong>Live 3-Band Equalizer (FFT)</strong></sub>
     </td>
@@ -52,9 +58,10 @@
 - **Command Center (`2×4` & `4×4`)**: Full expanded-style mixer inside Droppy's Command Center with compact bottom-right mode buttons.
 - **Output & Mic Switching**: Smooth blur-fade transition between Output devices (with apps mixer) and Microphone inputs.
 
-### Per-App Volume, Routing & Global Master
-- **Instant App Detection**: Per-process CoreAudio listeners detect audio apps (including WebKit/XPC and Electron helpers like Kaset, SakuraCord, Yab, Music, Spotify, and Discord) as soon as playback starts or pauses.
+### Per-App Volume, Routing & Microphone Input
+- **Instant App Detection**: Per-process CoreAudio listeners detect audio apps (including WebKit/XPC and Electron helpers like Kaset, SakuraCord, Yab, Music, Spotify, and Discord) as soon as playback or microphone capture starts or stops.
 - **Independent Output Routing**: Route any app to Built-in Speakers, external headphones/DACs, or **Global Master** — indicated right on each slider (`laptop`, `headphones`, or `globe` icon).
+- **Per-App Microphone Assignment**: Assign a preferred microphone to any app right from the **Mic** tab (`App Inputs` + `+ App`) or in **Settings → Output & input per app**. Whenever an assigned app starts capturing audio (or takes focus while recording), macOS automatically switches system input to that mic and restores your preferred mic when it stops.
 - **Global Master**: Secondary-click (right-click) any output device and select **Set as Global Volume** to pin the default reference for Global-following apps.
 
 ### 200% Boost Mode

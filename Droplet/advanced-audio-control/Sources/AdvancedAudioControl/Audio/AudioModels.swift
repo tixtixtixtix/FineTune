@@ -59,6 +59,75 @@ public enum DropletAppOutputIndicator: Equatable, Sendable {
     }
 }
 
+public enum DropletAppInputIndicator: Equatable, Sendable {
+    case builtInMic
+    case externalMic
+    case defaultMic
+
+    public var symbolName: String {
+        switch self {
+        case .builtInMic: return "laptopcomputer"
+        case .externalMic: return "mic.fill"
+        case .defaultMic: return "globe"
+        }
+    }
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .builtInMic: return "Built-in microphone"
+        case .externalMic: return "External microphone"
+        case .defaultMic: return "Follows Default Mic"
+        }
+    }
+}
+
+public struct DropletInputApp: Identifiable {
+    public var id: String { persistenceID }
+    public let pid: pid_t?
+    public let processObjectIDs: [AudioObjectID]
+    public let persistenceID: String
+    public let name: String
+    public let bundleID: String?
+    public let icon: NSImage
+    public var assignedInputUID: String?      // nil = follows Default / Preferred Mic
+    public let activeInputDeviceUID: String?  // live input device reported by CoreAudio
+    public let isCapturingInput: Bool
+    public let isFrontmost: Bool
+
+    public init(
+        pid: pid_t?,
+        processObjectIDs: [AudioObjectID],
+        persistenceID: String,
+        name: String,
+        bundleID: String?,
+        icon: NSImage,
+        assignedInputUID: String? = nil,
+        activeInputDeviceUID: String? = nil,
+        isCapturingInput: Bool = false,
+        isFrontmost: Bool = false
+    ) {
+        self.pid = pid
+        self.processObjectIDs = processObjectIDs
+        self.persistenceID = persistenceID
+        self.name = name
+        self.bundleID = bundleID
+        self.icon = icon
+        self.assignedInputUID = assignedInputUID
+        self.activeInputDeviceUID = activeInputDeviceUID
+        self.isCapturingInput = isCapturingInput
+        self.isFrontmost = isFrontmost
+    }
+}
+
+public struct DropletAssignableApp: Identifiable {
+    public var id: String { persistenceID }
+    public let pid: pid_t
+    public let persistenceID: String
+    public let name: String
+    public let bundleID: String?
+    public let icon: NSImage
+}
+
 // MARK: - Active Audio App Model
 
 public struct DropletAudioApp: Identifiable {

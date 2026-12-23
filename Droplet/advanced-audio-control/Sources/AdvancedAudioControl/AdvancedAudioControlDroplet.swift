@@ -44,8 +44,12 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
             engine.$outputDevices.map(\.count).removeDuplicates(),
             engine.$inputDevices.map(\.count).removeDuplicates()
         )
-        Publishers.CombineLatest4(
+        let appCounts = Publishers.CombineLatest(
             engine.$apps.map(\.count).removeDuplicates(),
+            engine.$inputApps.map(\.count).removeDuplicates()
+        )
+        Publishers.CombineLatest4(
+            appCounts,
             deviceCounts,
             engine.$selectedControlTab.removeDuplicates(),
             Publishers.CombineLatest(
@@ -187,8 +191,18 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
 
         let unwrappedPadding: CGFloat = isWrapped ? 0 : 16
         if engine.selectedControlTab == .input {
-            // Mic tab shows input devices cleanly without the playback Apps Slider below
-            return 34 + 8 + devicesHeight + unwrappedPadding
+            let inputAppCount = engine.inputApps.count
+            let inputAppsInnerHeight: CGFloat
+            if inputAppCount == 0 {
+                inputAppsInnerHeight = 36
+            } else if inputAppCount > 5 {
+                inputAppsInnerHeight = 210
+            } else {
+                inputAppsInnerHeight = CGFloat(inputAppCount) * 36
+                    + CGFloat(max(inputAppCount - 1, 0)) * 7
+            }
+            // VStack(spacing: 8): header(34) + gap(8) + devices + gap(8) + App Inputs header(19) + card padding(14) + rows
+            return 34 + 8 + devicesHeight + 8 + 19 + 14 + inputAppsInnerHeight + unwrappedPadding
         }
 
         let hasEQ = engine.isEQMode && engine.selectedEQAppID != nil
@@ -324,7 +338,7 @@ extension AdvancedAudioControlDroplet: ExpandedSurfaceHosting, ExpandedSurfacePr
 extension AdvancedAudioControlDroplet: SettingsPaneProviding, SettingsPagesProviding {
     public var settingsSearchEntries: [SettingsSearchEntry] {
         [
-            SettingsSearchEntry(title: "Output per app", keywords: ["routing", "app", "speakers", "headphones", "global master"]),
+            SettingsSearchEntry(title: "Output & input per app", keywords: ["routing", "app", "speakers", "headphones", "microphone", "mic", "input", "global master"]),
             SettingsSearchEntry(title: "Preferred devices", keywords: ["priority", "automatic", "output order", "input order", "switch"]),
             SettingsSearchEntry(title: "Equalizer & Boost", keywords: ["eq", "boost", "200%", "limiter", "low", "mid", "high"])
         ]
@@ -397,6 +411,12 @@ extension AdvancedAudioControlDroplet: MCPToolProviding {
                 title: "Toggle automatic preferred device switching",
                 summary: "Enables or disables automatic switching to preferred devices on connect/disconnect. Takes {\"enabled\": true|false}.",
                 inputSchemaJSON: #"{"type":"object","properties":{"enabled":{"type":"boolean"}},"required":["enabled"]}"#
+            ),
+            DropletMCPTool(
+                name: "set_app_input",
+                title: "Assign microphone per app",
+                summary: "Assigns a microphone input device to an app (or clears it when device is null). Takes {\"app\": \"Discord\", \"device\": \"MacBook Pro Microphone\"}.",
+                inputSchemaJSON: #"{"type":"object","properties":{"app":{"type":"string"},"device":{"type":["string","null"]}},"required":["app"]}"#
             )
         ]
     }
@@ -443,6 +463,16 @@ extension AdvancedAudioControlDroplet: MCPToolProviding {
                         "spectrumMax": (diag.maxBar * 1000).rounded() / 1000
                     ]
                 },
+                "inputApps": engine.inputApps.map { app -> [String: Any] in
+                    [
+                        "name": app.name,
+                        "persistenceID": app.persistenceID,
+                        "capturing": app.isCapturingInput,
+                        "assignedInputUID": app.assignedInputUID as Any,
+                        "activeInputDeviceUID": app.activeInputDeviceUID as Any
+                    ]
+                },
+                "savedAppInputRoutes": engine.savedAppInputRoutes,
                 "lastTapError": engine.lastTapError as Any
             ]
             let json = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
@@ -486,6 +516,32 @@ extension AdvancedAudioControlDroplet: MCPToolProviding {
             }
             engine.autoSwitchPreferredDevices = enabled
             return "{\"autoSwitchPreferredDevices\": \(enabled)}"
+
+        case "set_app_input":
+            guard let appName = args["app"] as? String else {
+                throw NSError(domain: "AdvancedAudioControl", code: 7, userInfo: [NSLocalizedDescriptionKey: "Missing 'app' string"])
+            }
+            let deviceName = args["device"] as? String
+            let targetUID: String?
+            if let deviceName, !deviceName.isEmpty {
+                guard let dev = engine.inputDevices.first(where: {
+                    $0.name.localizedCaseInsensitiveContains(deviceName) || $0.uid == deviceName
+                }) else {
+                    throw NSError(domain: "AdvancedAudioControl", code: 8, userInfo: [NSLocalizedDescriptionKey: "No connected input device matching '\(deviceName)'"])
+                }
+                targetUID = dev.uid
+            } else {
+                targetUID = nil
+            }
+            if let live = engine.inputApps.first(where: { $0.name.localizedCaseInsensitiveContains(appName) }) {
+                engine.setAppInputRoute(persistenceID: live.persistenceID, appName: live.name, deviceUID: targetUID)
+                return "{\"app\": \"\(live.name)\", \"deviceUID\": \(targetUID.map { "\"\($0)\"" } ?? "null")}"
+            }
+            if let running = engine.assignableRunningAppsForInput().first(where: { $0.name.localizedCaseInsensitiveContains(appName) }) {
+                engine.setAppInputRoute(persistenceID: running.persistenceID, appName: running.name, deviceUID: targetUID)
+                return "{\"app\": \"\(running.name)\", \"deviceUID\": \(targetUID.map { "\"\($0)\"" } ?? "null")}"
+            }
+            throw NSError(domain: "AdvancedAudioControl", code: 9, userInfo: [NSLocalizedDescriptionKey: "No running app matching '\(appName)'"])
 
         default:
             throw NSError(domain: "AdvancedAudioControl", code: 404, userInfo: [NSLocalizedDescriptionKey: "Unknown tool '\(name)'"])

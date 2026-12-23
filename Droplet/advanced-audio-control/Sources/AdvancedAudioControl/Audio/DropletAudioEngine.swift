@@ -24,6 +24,7 @@ public final class DropletAudioEngine: ObservableObject {
     @Published public private(set) var activeOutputUID: String = ""
     @Published public private(set) var activeInputUID: String = ""
     @Published public private(set) var apps: [DropletAudioApp] = []
+    @Published public private(set) var inputApps: [DropletInputApp] = []
 
     // Shared live HUD state for smooth in-place morphing across Boost, Mute, and Global Master
     public struct AudioHUDState: Equatable, Sendable {
@@ -114,6 +115,8 @@ public final class DropletAudioEngine: ObservableObject {
     @Published public var savedAppGains: [String: Double] = [:]
     @Published public var savedAppMutes: [String: Bool] = [:]
     @Published public var savedAppRoutes: [String: String] = [:]
+    @Published public var savedAppInputRoutes: [String: String] = [:]
+    @Published public var savedAppInputNames: [String: String] = [:]
     @Published public var savedAppEQ: [String: DropletThreeBandEQ] = [:]
     @Published public var defaultEQPreset: EQPreset = .flat {
         didSet {
@@ -181,6 +184,7 @@ public final class DropletAudioEngine: ObservableObject {
     private var processesListenerBlock: AudioObjectPropertyListenerBlock?
     private var processRunningListenerBlocks: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
     private var processRunningOutputListenerBlocks: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
+    private var processRunningInputListenerBlocks: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
     private var deviceAliveListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
     private var deviceOutputStreamListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
     private var deviceInputStreamListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
@@ -189,6 +193,10 @@ public final class DropletAudioEngine: ObservableObject {
     private var processPollTimer: Timer?
     private var preferredSettleTasks: [Task<Void, Never>] = []
     private var tapRetryTask: Task<Void, Never>?
+    private var workspaceActivationObserver: NSObjectProtocol?
+    private var activeAutoInputOverrideAppID: String? = nil
+    private var preAppOverrideInputUID: String? = nil
+    private var manualInputOverrideDuringCapture = false
     private var visibleSurfaceCount: Int = 0
     private var cancellables: Set<AnyCancellable> = []
 
@@ -204,6 +212,8 @@ public final class DropletAudioEngine: ObservableObject {
         static let appGains = "audio.appGains"
         static let appMutes = "audio.appMutes"
         static let appRoutes = "audio.appRoutes"
+        static let appInputRoutes = "audio.appInputRoutes"
+        static let appInputNames = "audio.appInputNames"
         static let appEQ = "audio.appEQ"
         static let defaultPreset = "audio.defaultEQPreset"
         static let softLimiter = "audio.softLimiter"
@@ -230,6 +240,7 @@ public final class DropletAudioEngine: ObservableObject {
         }
         refreshAudioApps()
         installCoreAudioListeners()
+        installWorkspaceActivationObserver()
         startProcessMonitorTimer()
 
         // Immediately refresh apps whenever the shelf or expanded surface opens
@@ -285,6 +296,10 @@ public final class DropletAudioEngine: ObservableObject {
         cancelPreferredDeviceSettleChecks()
         tapRetryTask?.cancel()
         tapRetryTask = nil
+        if let observer = workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            workspaceActivationObserver = nil
+        }
         cancellables.removeAll()
 
         removeCoreAudioListeners()
@@ -326,6 +341,48 @@ public final class DropletAudioEngine: ObservableObject {
         return []
     }
 
+    public func displayedInputApps(isPreview: Bool) -> [DropletInputApp] {
+        if !inputApps.isEmpty { return inputApps }
+        if isPreview { return Self.previewInputApps }
+        return []
+    }
+
+    public func assignableRunningAppsForInput() -> [DropletAssignableApp] {
+        let existingIDs = Set(inputApps.map(\.persistenceID))
+        let selfPID = getpid()
+        var seen = Set<String>()
+        var result: [DropletAssignableApp] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  app.bundleURL?.pathExtension == "app",
+                  app.processIdentifier != selfPID,
+                  app.bundleIdentifier != "iordv.Droppy" else { continue }
+            let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? "App"
+            let persistenceID = app.bundleIdentifier ?? name
+            guard !existingIDs.contains(persistenceID), seen.insert(persistenceID).inserted else { continue }
+            let icon = app.icon ?? NSImage(systemSymbolName: "app.fill", accessibilityDescription: name) ?? NSImage()
+            result.append(
+                DropletAssignableApp(
+                    pid: app.processIdentifier,
+                    persistenceID: persistenceID,
+                    name: name,
+                    bundleID: app.bundleIdentifier,
+                    icon: icon
+                )
+            )
+        }
+        result.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return result
+    }
+
+    public var savedOnlyInputAppRules: [(persistenceID: String, name: String, assignedUID: String)] {
+        let liveIDs = Set(inputApps.map(\.persistenceID))
+        return savedAppInputRoutes
+            .filter { !liveIDs.contains($0.key) }
+            .map { (persistenceID: $0.key, name: savedAppInputNames[$0.key] ?? $0.key, assignedUID: $0.value) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
     public var resolvedGlobalMasterUID: String {
         if let uid = globalMasterDeviceUID, outputDevices.contains(where: { $0.uid == uid }) {
             return uid
@@ -365,6 +422,9 @@ public final class DropletAudioEngine: ObservableObject {
     public func selectInputDevice(_ uid: String) {
         guard let device = inputDevices.first(where: { $0.uid == uid }) else { return }
         cancelPreferredDeviceSettleChecks()
+        if inputApps.contains(where: \.isCapturingInput) {
+            manualInputOverrideDuringCapture = true
+        }
         if setSystemDefaultDevice(device.deviceID, isInput: true) {
             activeInputUID = uid
         } else {
@@ -622,6 +682,139 @@ public final class DropletAudioEngine: ObservableObject {
         persistPreferences()
     }
 
+    // MARK: - Per-App Microphone Input Assignment & Auto-Switching
+
+    public func setAppInputRoute(persistenceID: String, appName: String? = nil, deviceUID: String?) {
+        if let deviceUID, !deviceUID.isEmpty {
+            savedAppInputRoutes[persistenceID] = deviceUID
+            if let appName, !appName.isEmpty {
+                savedAppInputNames[persistenceID] = appName
+            } else if let liveName = inputApps.first(where: { $0.persistenceID == persistenceID })?.name {
+                savedAppInputNames[persistenceID] = liveName
+            }
+            if let dev = inputDevices.first(where: { $0.uid == deviceUID }) {
+                knownInputNames[deviceUID] = dev.name
+            }
+        } else {
+            savedAppInputRoutes.removeValue(forKey: persistenceID)
+            savedAppInputNames.removeValue(forKey: persistenceID)
+        }
+
+        manualInputOverrideDuringCapture = false
+        persistPreferences()
+        refreshAudioApps()
+        evaluatePerAppInputRouting(forceSwitchForAppID: persistenceID)
+        host?.feedback.play(.tick)
+    }
+
+    public func resetAllAppInputRoutesToDefault() {
+        savedAppInputRoutes.removeAll()
+        savedAppInputNames.removeAll()
+        manualInputOverrideDuringCapture = false
+        persistPreferences()
+        refreshAudioApps()
+        evaluatePerAppInputRouting()
+        host?.feedback.play(.tick)
+    }
+
+    public func inputIndicator(for app: DropletInputApp) -> DropletAppInputIndicator {
+        guard let assignedUID = app.assignedInputUID else {
+            return .defaultMic
+        }
+        if let dev = inputDevices.first(where: { $0.uid == assignedUID })
+            ?? Self.previewInputDevices.first(where: { $0.uid == assignedUID }) {
+            return dev.isBuiltIn ? .builtInMic : .externalMic
+        }
+        let name = (knownInputNames[assignedUID] ?? "").lowercased()
+        if name.contains("macbook") || name.contains("built-in") {
+            return .builtInMic
+        }
+        return .externalMic
+    }
+
+    public func inputDeviceDisplayName(for uid: String?) -> String {
+        guard let uid, !uid.isEmpty else { return "Default" }
+        return inputDevices.first(where: { $0.uid == uid })?.name
+            ?? knownInputNames[uid]
+            ?? Self.previewInputDevices.first(where: { $0.uid == uid })?.name
+            ?? uid
+    }
+
+    private func resolveActivePerAppInputWinner(preferredAppID: String? = nil) -> (app: DropletInputApp, device: DropletAudioDevice)? {
+        let capturingWithDevice: [(app: DropletInputApp, device: DropletAudioDevice)] = inputApps.compactMap { app in
+            guard app.isCapturingInput,
+                  let assignedUID = app.assignedInputUID,
+                  let device = inputDevices.first(where: { $0.uid == assignedUID && isDeviceAlive($0.deviceID) }) else {
+                return nil
+            }
+            return (app, device)
+        }
+        guard !capturingWithDevice.isEmpty else { return nil }
+
+        if let preferredAppID,
+           let match = capturingWithDevice.first(where: { $0.app.persistenceID == preferredAppID }) {
+            return match
+        }
+        if let frontmost = capturingWithDevice.first(where: { $0.app.isFrontmost }) {
+            return frontmost
+        }
+        if let currentID = activeAutoInputOverrideAppID,
+           let stillActive = capturingWithDevice.first(where: { $0.app.persistenceID == currentID }) {
+            return stillActive
+        }
+        return capturingWithDevice.first
+    }
+
+    private func evaluatePerAppInputRouting(forceSwitchForAppID: String? = nil) {
+        let anyCapturing = inputApps.contains(where: \.isCapturingInput)
+        if !anyCapturing {
+            manualInputOverrideDuringCapture = false
+        }
+
+        if let winner = resolveActivePerAppInputWinner(preferredAppID: forceSwitchForAppID) {
+            if manualInputOverrideDuringCapture && forceSwitchForAppID == nil {
+                return
+            }
+            if activeAutoInputOverrideAppID == nil {
+                preAppOverrideInputUID = activeInputUID
+            }
+            activeAutoInputOverrideAppID = winner.app.persistenceID
+            let liveDefaultID = readDefaultDeviceID(isInput: true)
+            if liveDefaultID != winner.device.deviceID || activeInputUID != winner.device.uid {
+                isApplyingPreferredSwitch = true
+                defer { isApplyingPreferredSwitch = false }
+                if setSystemDefaultDevice(winner.device.deviceID, isInput: true) {
+                    activeInputUID = winner.device.uid
+                    isMicMuted = winner.device.isMuted
+                    host?.log.info("Per-app mic switched to \(winner.device.name) for \(winner.app.name)")
+                }
+            }
+            return
+        }
+
+        // No capturing app requires an assigned mic anymore — restore preferred or previous default mic.
+        guard activeAutoInputOverrideAppID != nil else { return }
+        activeAutoInputOverrideAppID = nil
+        let restoreUID = preAppOverrideInputUID
+        preAppOverrideInputUID = nil
+
+        if autoSwitchPreferredDevices {
+            applyPreferredInputPriorityNow()
+        } else if let restoreUID,
+                  let dev = inputDevices.first(where: { $0.uid == restoreUID && isDeviceAlive($0.deviceID) }) {
+            let liveDefaultID = readDefaultDeviceID(isInput: true)
+            if liveDefaultID != dev.deviceID {
+                isApplyingPreferredSwitch = true
+                defer { isApplyingPreferredSwitch = false }
+                if setSystemDefaultDevice(dev.deviceID, isInput: true) {
+                    activeInputUID = dev.uid
+                    isMicMuted = dev.isMuted
+                    host?.log.info("Restored default mic to \(dev.name)")
+                }
+            }
+        }
+    }
+
     public func outputIndicator(for app: DropletAudioApp) -> DropletAppOutputIndicator {
         guard let routedUID = app.routedDeviceUID else {
             return .globalMaster
@@ -788,6 +981,20 @@ public final class DropletAudioEngine: ObservableObject {
 
     public func applyPreferredInputPriorityNow() {
         guard autoSwitchPreferredDevices, !isApplyingPreferredSwitch else { return }
+        // Respect an active per-app microphone override while that app is capturing audio
+        if !manualInputOverrideDuringCapture,
+           let perAppWinner = resolveActivePerAppInputWinner() {
+            let liveDefaultID = readDefaultDeviceID(isInput: true)
+            guard liveDefaultID != perAppWinner.device.deviceID || activeInputUID != perAppWinner.device.uid else { return }
+            isApplyingPreferredSwitch = true
+            defer { isApplyingPreferredSwitch = false }
+            if setSystemDefaultDevice(perAppWinner.device.deviceID, isInput: true) {
+                activeInputUID = perAppWinner.device.uid
+                isMicMuted = perAppWinner.device.isMuted
+                host?.log.info("Maintained per-app mic \(perAppWinner.device.name) for \(perAppWinner.app.name)")
+            }
+            return
+        }
         guard let winner = DropletPreferredDeviceResolver.resolveHighestPriority(
             autoSwitchEnabled: true,
             priorityOrder: inputPriorityOrder,
@@ -1071,7 +1278,9 @@ public final class DropletAudioEngine: ObservableObject {
         "com.apple.corespeech",
         "com.apple.CoreSpeech",
         "com.apple.VoiceControl",
-        "com.apple.voicecontrol"
+        "com.apple.voicecontrol",
+        "com.apple.controlcenter",
+        "com.apple.systemuiserver"
     ]
 
     private static let systemDaemonNames: [String] = [
@@ -1081,7 +1290,8 @@ public final class DropletAudioEngine: ObservableObject {
         "audiomxd",
         "speechrecognitiond",
         "dictationd",
-        "corespeech"
+        "corespeech",
+        "mediaremoteuiservice"
     ]
 
     /// Known WebKit / XPC / Electron / Chromium helper suffixes appended to a host app's localized name.
@@ -1102,8 +1312,11 @@ public final class DropletAudioEngine: ObservableObject {
     ]
 
     private static func isSystemDaemon(bundleID: String?, name: String) -> Bool {
-        if let bundleID, systemDaemonPrefixes.contains(where: { bundleID.hasPrefix($0) }) {
-            return true
+        if let bundleID {
+            let loweredBID = bundleID.lowercased()
+            if systemDaemonPrefixes.contains(where: { loweredBID.hasPrefix($0.lowercased()) }) {
+                return true
+            }
         }
         let lowered = name.lowercased()
         return systemDaemonNames.contains(where: { lowered.hasPrefix($0) })
@@ -1125,10 +1338,16 @@ public final class DropletAudioEngine: ObservableObject {
         var groupedByHostPID: [pid_t: [AudioObjectID]] = [:]
         var resolvedAppByHostPID: [pid_t: NSRunningApplication] = [:]
         var fallbackNameByHostPID: [pid_t: String] = [:]
+
+        var inputGroupedByHostPID: [pid_t: [AudioObjectID]] = [:]
+        var inputActiveDeviceByHostPID: [pid_t: String] = [:]
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let selfPID = getpid()
 
         for objID in processObjects {
-            guard isProcessRunningAudio(objID),
+            let runningOutput = isProcessRunningAudio(objID)
+            let runningInput = isProcessRunningInput(objID)
+            guard runningOutput || runningInput,
                   let rawPID = readProcessPID(objID),
                   rawPID > 0,
                   rawPID != selfPID else { continue }
@@ -1149,6 +1368,7 @@ public final class DropletAudioEngine: ObservableObject {
                 continue
             }
 
+            let targetPID: pid_t
             if let hostApp = resolveHostApplication(
                 for: rawPID,
                 rawApp: rawApp,
@@ -1159,13 +1379,24 @@ public final class DropletAudioEngine: ObservableObject {
             ) {
                 let hostPID = hostApp.processIdentifier
                 if hostPID == selfPID || hostApp.bundleIdentifier == "iordv.Droppy" { continue }
-                groupedByHostPID[hostPID, default: []].append(objID)
                 resolvedAppByHostPID[hostPID] = hostApp
+                targetPID = hostPID
             } else {
                 let cleanedName = Self.stripHelperSuffix(from: rawName)
-                groupedByHostPID[rawPID, default: []].append(objID)
                 if !cleanedName.isEmpty {
                     fallbackNameByHostPID[rawPID] = cleanedName
+                }
+                targetPID = rawPID
+            }
+
+            if runningOutput {
+                groupedByHostPID[targetPID, default: []].append(objID)
+            }
+            if runningInput {
+                inputGroupedByHostPID[targetPID, default: []].append(objID)
+                if inputActiveDeviceByHostPID[targetPID] == nil,
+                   let activeInUID = readProcessInputDeviceUID(objID) {
+                    inputActiveDeviceByHostPID[targetPID] = activeInUID
                 }
             }
         }
@@ -1246,6 +1477,106 @@ public final class DropletAudioEngine: ObservableObject {
             apps = nextApps
         }
 
+        // Build per-app microphone input list:
+        // 1) Apps currently capturing from a microphone (isCapturingInput = true, shown first)
+        // 2) Active playback audio apps (so users can pre-assign mics to Discord/Zoom/browser before joining calls)
+        // 3) Currently running apps that already have a saved mic assignment
+        var nextInputApps: [DropletInputApp] = []
+        var seenInputPersistenceIDs = Set<String>()
+
+        for (pid, objectIDs) in inputGroupedByHostPID {
+            let sortedIDs = objectIDs.sorted()
+            let running = resolvedAppByHostPID[pid]
+                ?? runningAppsByPID[pid]
+                ?? NSRunningApplication(processIdentifier: pid)
+            let rawDisplay = running?.localizedName
+                ?? fallbackNameByHostPID[pid]
+                ?? processName(for: pid)
+                ?? "App \(pid)"
+            let name = Self.stripHelperSuffix(from: rawDisplay)
+            let bundleID = running?.bundleIdentifier
+            let persistenceID = bundleID ?? name
+            guard seenInputPersistenceIDs.insert(persistenceID).inserted else { continue }
+            let icon = running?.icon ?? NSImage(systemSymbolName: "app.fill", accessibilityDescription: name) ?? NSImage()
+
+            nextInputApps.append(
+                DropletInputApp(
+                    pid: pid,
+                    processObjectIDs: sortedIDs,
+                    persistenceID: persistenceID,
+                    name: name,
+                    bundleID: bundleID,
+                    icon: icon,
+                    assignedInputUID: savedAppInputRoutes[persistenceID],
+                    activeInputDeviceUID: inputActiveDeviceByHostPID[pid],
+                    isCapturingInput: true,
+                    isFrontmost: pid == frontmostPID
+                )
+            )
+        }
+
+        for app in nextApps where seenInputPersistenceIDs.insert(app.persistenceID).inserted {
+            nextInputApps.append(
+                DropletInputApp(
+                    pid: app.id,
+                    processObjectIDs: [],
+                    persistenceID: app.persistenceID,
+                    name: app.name,
+                    bundleID: app.bundleID,
+                    icon: app.icon,
+                    assignedInputUID: savedAppInputRoutes[app.persistenceID],
+                    activeInputDeviceUID: nil,
+                    isCapturingInput: false,
+                    isFrontmost: app.id == frontmostPID
+                )
+            )
+        }
+
+        for app in appBundles {
+            let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? ""
+            let persistenceID = app.bundleIdentifier ?? name
+            guard !persistenceID.isEmpty,
+                  let assignedUID = savedAppInputRoutes[persistenceID],
+                  seenInputPersistenceIDs.insert(persistenceID).inserted else { continue }
+            let icon = app.icon ?? NSImage(systemSymbolName: "app.fill", accessibilityDescription: name) ?? NSImage()
+            nextInputApps.append(
+                DropletInputApp(
+                    pid: app.processIdentifier,
+                    processObjectIDs: [],
+                    persistenceID: persistenceID,
+                    name: name.isEmpty ? (savedAppInputNames[persistenceID] ?? persistenceID) : name,
+                    bundleID: app.bundleIdentifier,
+                    icon: icon,
+                    assignedInputUID: assignedUID,
+                    activeInputDeviceUID: nil,
+                    isCapturingInput: false,
+                    isFrontmost: app.processIdentifier == frontmostPID
+                )
+            )
+        }
+
+        nextInputApps.sort { lhs, rhs in
+            if lhs.isCapturingInput != rhs.isCapturingInput {
+                return lhs.isCapturingInput && !rhs.isCapturingInput
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+
+        let inputChanged = inputApps.count != nextInputApps.count || zip(inputApps, nextInputApps).contains { lhs, rhs in
+            lhs.persistenceID != rhs.persistenceID
+                || lhs.pid != rhs.pid
+                || lhs.name != rhs.name
+                || lhs.assignedInputUID != rhs.assignedInputUID
+                || lhs.activeInputDeviceUID != rhs.activeInputDeviceUID
+                || lhs.isCapturingInput != rhs.isCapturingInput
+                || lhs.isFrontmost != rhs.isFrontmost
+        }
+        if inputChanged {
+            inputApps = nextInputApps
+        }
+
+        evaluatePerAppInputRouting()
+
         if let eqPID = selectedEQAppID, !nextApps.contains(where: { $0.id == eqPID }) {
             selectedEQAppID = nil
         }
@@ -1311,6 +1642,24 @@ public final class DropletAudioEngine: ObservableObject {
         }
         processesListenerBlock = procBlock
         AudioObjectAddPropertyListenerBlock(systemObject, &procAddr, DispatchQueue.main, procBlock)
+    }
+
+    private func installWorkspaceActivationObserver() {
+        if let existing = workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(existing)
+        }
+        workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActivated, !self.savedAppInputRoutes.isEmpty else { return }
+                if self.inputApps.contains(where: \.isCapturingInput) {
+                    self.refreshAudioApps()
+                }
+            }
+        }
     }
 
     private func removeCoreAudioListeners() {
@@ -1516,6 +1865,16 @@ public final class DropletAudioEngine: ObservableObject {
                AudioObjectAddPropertyListenerBlock(objID, &outAddr, DispatchQueue.main, block) == noErr {
                 processRunningOutputListenerBlocks[objID] = block
             }
+
+            var inAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectHasProperty(objID, &inAddr),
+               AudioObjectAddPropertyListenerBlock(objID, &inAddr, DispatchQueue.main, block) == noErr {
+                processRunningInputListenerBlocks[objID] = block
+            }
         }
     }
 
@@ -1536,10 +1895,20 @@ public final class DropletAudioEngine: ObservableObject {
             )
             AudioObjectRemovePropertyListenerBlock(objID, &outAddr, DispatchQueue.main, block)
         }
+        if let block = processRunningInputListenerBlocks.removeValue(forKey: objID) {
+            var inAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(objID, &inAddr, DispatchQueue.main, block)
+        }
     }
 
     private func clearPerProcessAudioListeners() {
-        let allIDs = Set(processRunningListenerBlocks.keys).union(processRunningOutputListenerBlocks.keys)
+        let allIDs = Set(processRunningListenerBlocks.keys)
+            .union(processRunningOutputListenerBlocks.keys)
+            .union(processRunningInputListenerBlocks.keys)
         for objID in allIDs {
             removePerProcessListeners(for: objID)
         }
@@ -1620,6 +1989,8 @@ public final class DropletAudioEngine: ObservableObject {
         savedAppGains = prefs.value(forKey: PrefKey.appGains, default: [:])
         savedAppMutes = prefs.value(forKey: PrefKey.appMutes, default: [:])
         savedAppRoutes = prefs.value(forKey: PrefKey.appRoutes, default: [:])
+        savedAppInputRoutes = prefs.value(forKey: PrefKey.appInputRoutes, default: [:])
+        savedAppInputNames = prefs.value(forKey: PrefKey.appInputNames, default: [:])
         savedAppEQ = prefs.value(forKey: PrefKey.appEQ, default: [:])
         defaultEQPreset = prefs.value(forKey: PrefKey.defaultPreset, default: .flat)
         softLimiterEnabled = prefs.value(forKey: PrefKey.softLimiter, default: true)
@@ -1637,6 +2008,8 @@ public final class DropletAudioEngine: ObservableObject {
         prefs.setValue(savedAppGains, forKey: PrefKey.appGains)
         prefs.setValue(savedAppMutes, forKey: PrefKey.appMutes)
         prefs.setValue(savedAppRoutes, forKey: PrefKey.appRoutes)
+        prefs.setValue(savedAppInputRoutes, forKey: PrefKey.appInputRoutes)
+        prefs.setValue(savedAppInputNames, forKey: PrefKey.appInputNames)
         prefs.setValue(savedAppEQ, forKey: PrefKey.appEQ)
         prefs.setValue(defaultEQPreset, forKey: PrefKey.defaultPreset)
         prefs.setValue(softLimiterEnabled, forKey: PrefKey.softLimiter)
@@ -1975,6 +2348,39 @@ public final class DropletAudioEngine: ObservableObject {
         return false
     }
 
+    private func isProcessRunningInput(_ objectID: AudioObjectID) -> Bool {
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var inAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningInput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        return AudioObjectHasProperty(objectID, &inAddr)
+            && AudioObjectGetPropertyData(objectID, &inAddr, 0, nil, &size, &running) == noErr
+            && running != 0
+    }
+
+    private func readProcessInputDeviceUID(_ objectID: AudioObjectID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyDevices,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(objectID, &addr) else { return nil }
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(objectID, &addr, 0, nil, &size) == noErr, size > 0 else { return nil }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devs = Array(repeating: AudioDeviceID(kAudioObjectUnknown), count: count)
+        guard AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &devs) == noErr else { return nil }
+        for devID in devs where devID != AudioDeviceID(kAudioObjectUnknown) {
+            if let uid = readDeviceUID(devID), !Self.isInternalVirtualDeviceUID(uid) {
+                return uid
+            }
+        }
+        return nil
+    }
+
     private func readProcessPID(_ objectID: AudioObjectID) -> pid_t? {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioProcessPropertyPID,
@@ -2205,6 +2611,35 @@ public final class DropletAudioEngine: ObservableObject {
                 isMuted: false,
                 routedDeviceUID: "preview-edifier-w60",
                 eq: .flat
+            )
+        ]
+    }
+
+    public static var previewInputApps: [DropletInputApp] {
+        [
+            DropletInputApp(
+                pid: 9003,
+                processObjectIDs: [],
+                persistenceID: "com.hnc.Discord",
+                name: "Discord",
+                bundleID: "com.hnc.Discord",
+                icon: makePreviewAppBadge(symbol: "headphones", color: NSColor(red: 0.35, green: 0.40, blue: 0.95, alpha: 1)),
+                assignedInputUID: "preview-macbook-mic",
+                activeInputDeviceUID: "preview-macbook-mic",
+                isCapturingInput: true,
+                isFrontmost: true
+            ),
+            DropletInputApp(
+                pid: 9001,
+                processObjectIDs: [],
+                persistenceID: "net.whatsapp.WhatsApp",
+                name: "WhatsApp",
+                bundleID: "net.whatsapp.WhatsApp",
+                icon: makePreviewAppBadge(symbol: "phone.bubble.fill", color: NSColor(red: 0.14, green: 0.82, blue: 0.36, alpha: 1)),
+                assignedInputUID: nil,
+                activeInputDeviceUID: nil,
+                isCapturingInput: false,
+                isFrontmost: false
             )
         ]
     }

@@ -56,8 +56,8 @@ struct AudioControlSettingsPane: View {
             } content: {
                 DropletSettingsCard {
                     DropletSettingsPageLink(
-                        "Output per app",
-                        subtitle: "Route each app to its own speakers or headphones",
+                        "Output & input per app",
+                        subtitle: "Route each app's speakers and microphone input",
                         page: AudioControlSettingsPageID.outputPerApp,
                         icon: DropletSettingsIconLoader.image(named: "OutputPerApp")
                     )
@@ -460,7 +460,7 @@ struct OutputPerAppSettingsPage: View {
             }
 
             DropletSettingsSection {
-                settingsSectionHeader("Active applications")
+                settingsSectionHeader("Output per app")
             } content: {
                 DropletSettingsCard {
                     if engine.apps.isEmpty {
@@ -495,7 +495,169 @@ struct OutputPerAppSettingsPage: View {
                     }
                 }
             }
+
+            DropletSettingsSection {
+                settingsSectionHeader("Microphone per app")
+            } content: {
+                DropletSettingsCard {
+                    DropletControlRow(
+                        title: "Reset microphone overrides",
+                        infoTip: "When an app with an assigned microphone starts capturing audio, macOS automatically switches system input to that mic and restores your preferred mic when it stops."
+                    ) {
+                        Button("Reset all to Default") {
+                            engine.resetAllAppInputRoutesToDefault()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(engine.savedAppInputRoutes.isEmpty)
+                    }
+
+                    let savedOffline = engine.savedOnlyInputAppRules
+                    if engine.inputApps.isEmpty && savedOffline.isEmpty {
+                        Text("Assign a microphone to any running app below — macOS switches automatically when that app records.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(engine.inputApps) { app in
+                            inputAppSettingsRow(
+                                persistenceID: app.persistenceID,
+                                name: app.isCapturingInput ? "\(app.name) (Live)" : app.name,
+                                assignedUID: app.assignedInputUID
+                            )
+                        }
+
+                        ForEach(savedOffline, id: \.persistenceID) { rule in
+                            inputAppSettingsRow(
+                                persistenceID: rule.persistenceID,
+                                name: rule.name,
+                                assignedUID: rule.assignedUID
+                            )
+                        }
+                    }
+                }
+
+                HStack {
+                    Spacer()
+                    AddInputAppButton(
+                        apps: engine.assignableRunningAppsForInput(),
+                        hasInputs: !engine.inputDevices.isEmpty,
+                        onAdd: { app in
+                            let defaultTarget = engine.activeInputUID.isEmpty
+                                ? engine.inputDevices.first?.uid
+                                : engine.activeInputUID
+                            engine.setAppInputRoute(
+                                persistenceID: app.persistenceID,
+                                appName: app.name,
+                                deviceUID: defaultTarget
+                            )
+                        }
+                    )
+                }
+                .padding(.top, 4)
+            }
         }
+        .onAppear {
+            engine.beginObservingSurface()
+            engine.refreshAllDevices(triggerPreferredSwitch: false)
+        }
+        .onDisappear {
+            engine.endObservingSurface()
+        }
+    }
+
+    private func inputAppSettingsRow(
+        persistenceID: String,
+        name: String,
+        assignedUID: String?
+    ) -> some View {
+        let selection = Binding<String>(
+            get: { assignedUID ?? "__default__" },
+            set: { next in
+                engine.setAppInputRoute(
+                    persistenceID: persistenceID,
+                    appName: name.replacingOccurrences(of: " (Live)", with: ""),
+                    deviceUID: next == "__default__" ? nil : next
+                )
+            }
+        )
+
+        var options: [SettingsPickerOption<String>] = [
+            SettingsPickerOption(
+                id: "__default__",
+                title: "Follow Default Mic",
+                icon: "globe"
+            )
+        ] + engine.inputDevices.map {
+            SettingsPickerOption(id: $0.uid, title: $0.name, icon: "mic.fill")
+        }
+
+        if let assignedUID, !engine.inputDevices.contains(where: { $0.uid == assignedUID }) {
+            let offlineName = engine.knownInputNames[assignedUID] ?? assignedUID
+            options.append(
+                SettingsPickerOption(
+                    id: assignedUID,
+                    title: "\(offlineName) (Not connected)",
+                    icon: "mic.slash.fill"
+                )
+            )
+        }
+
+        return DropletControlRow(title: name) {
+            DropletLiquidMenuPicker(
+                "\(name) microphone",
+                selection: selection,
+                options: options
+            )
+        }
+    }
+}
+
+private struct AddInputAppButton: View {
+    let apps: [DropletAssignableApp]
+    let hasInputs: Bool
+    let onAdd: (DropletAssignableApp) -> Void
+
+    var body: some View {
+        DroppyKitLiquidMenuButton(
+            title: "Add app",
+            attachment: .topTrailing,
+            items: {
+                if apps.isEmpty || !hasInputs {
+                    return [
+                        DropletLiquidMenuItem(
+                            title: hasInputs ? "No additional running apps" : "No microphones connected",
+                            systemImage: "checkmark.circle",
+                            isEnabled: false
+                        )
+                    ]
+                }
+                return apps.map { app in
+                    DropletLiquidMenuItem(
+                        title: app.name,
+                        systemImage: "app.fill",
+                        action: { onAdd(app) }
+                    )
+                }
+            }
+        ) {
+            HStack(spacing: 5) {
+                Text("Add app")
+                    .font(.system(size: 12.5, weight: .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+            }
+            .foregroundStyle((apps.isEmpty || !hasInputs) ? .tertiary : .secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Color.primary.opacity(0.08))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+            )
+        }
+        .disabled(apps.isEmpty || !hasInputs)
     }
 }
 
