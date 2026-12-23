@@ -199,6 +199,7 @@ public final class DropletAudioEngine: ObservableObject {
     private var activeAutoInputOverrideAppID: String? = nil
     private var preAppOverrideInputUID: String? = nil
     private var manualInputOverrideDuringCapture = false
+    private var draggingDeviceUID: String? = nil
     private var visibleSurfaceCount: Int = 0
     private var cancellables: Set<AnyCancellable> = []
 
@@ -475,7 +476,45 @@ public final class DropletAudioEngine: ObservableObject {
         )
     }
 
+    /// Real-time audio-only device volume update during active slider drag (zero `@Published` tree redraws).
+    public func previewDeviceVolume(_ uid: String, isInput: Bool, to gain: Double) {
+        let clamped = min(max(gain.isFinite ? gain : 0, 0.0), 2.0)
+        draggingDeviceUID = uid
+        if isInput {
+            guard let dev = inputDevices.first(where: { $0.uid == uid }) else { return }
+            let hardwareScalar = min(clamped, 1.0)
+            setHardwareVolume(deviceID: dev.deviceID, isInput: true, scalar: Float32(hardwareScalar))
+            let nextMuted = hardwareScalar <= 0.001
+            if nextMuted != dev.isMuted {
+                setHardwareMute(deviceID: dev.deviceID, isInput: true, muted: nextMuted)
+            }
+            return
+        }
+
+        guard let dev = outputDevices.first(where: { $0.uid == uid }) else { return }
+        let hardwareScalar = min(clamped, 1.0)
+        setHardwareVolume(deviceID: dev.deviceID, isInput: false, scalar: Float32(hardwareScalar))
+        let nextMuted = clamped <= 0.001
+        if nextMuted != dev.isMuted {
+            setHardwareMute(deviceID: dev.deviceID, isInput: false, muted: nextMuted)
+        }
+        deviceBoostMultipliers[uid] = max(clamped, 1.0)
+        for app in apps {
+            let targetUID = app.routedDeviceUID ?? resolvedGlobalMasterUID
+            if targetUID == uid {
+                let tap = ensureTapIfNeeded(for: app)
+                tap?.gain = Float(effectiveGain(for: app))
+                if clamped > 0.001 && isGlobalMuted && (uid == resolvedGlobalMasterUID || uid == activeOutputUID) {
+                    tap?.isMuted = app.isMuted
+                }
+            }
+        }
+    }
+
     public func setDeviceVolume(_ uid: String, isInput: Bool, to gain: Double) {
+        if draggingDeviceUID == uid {
+            draggingDeviceUID = nil
+        }
         let clamped = min(max(gain.isFinite ? gain : 0, 0.0), 2.0)
         if isInput {
             guard let idx = inputDevices.firstIndex(where: { $0.uid == uid }) else { return }
@@ -631,6 +670,29 @@ public final class DropletAudioEngine: ObservableObject {
     }
 
     // MARK: - Per-App Audio Actions
+
+    /// Real-time audio-only per-app gain update during active slider drag (zero `@Published` tree redraws).
+    public func previewAppVolume(pid: pid_t, gain: Double) {
+        let clamped = min(max(gain.isFinite ? gain : 1.0, 0.0), 2.0)
+        guard let app = apps.first(where: { $0.id == pid }) else { return }
+        var transient = app
+        transient.gain = clamped
+        if clamped > 0.001 && transient.isMuted {
+            transient.isMuted = false
+        }
+        let tap = ensureTapIfNeeded(for: transient)
+        tap?.gain = Float(effectiveGain(for: transient))
+        tap?.isMuted = isGlobalMuted || transient.isMuted
+    }
+
+    /// Real-time audio-only per-app EQ update during active EQ handle drag (zero `@Published` tree redraws).
+    public func previewAppEQ(pid: pid_t, eq: DropletThreeBandEQ) {
+        guard let app = apps.first(where: { $0.id == pid }) else { return }
+        var transient = app
+        transient.eq = eq
+        let tap = ensureTapIfNeeded(for: transient, forceForSpectrum: true)
+        tap?.updateEQ(eq)
+    }
 
     public func setAppVolume(pid: pid_t, gain: Double) {
         let clamped = min(max(gain.isFinite ? gain : 1.0, 0.0), 2.0)
@@ -2077,8 +2139,10 @@ public final class DropletAudioEngine: ObservableObject {
 
     private func syncVolumeFromHardware(deviceID: AudioDeviceID) {
         guard let idx = outputDevices.firstIndex(where: { $0.deviceID == deviceID }) else { return }
-        let hw = Double(readHardwareVolume(deviceID: deviceID, isInput: false))
         let uid = outputDevices[idx].uid
+        // Avoid CoreAudio echo redraws while the user is actively dragging this slider
+        if draggingDeviceUID == uid { return }
+        let hw = Double(readHardwareVolume(deviceID: deviceID, isInput: false))
         let nextVol: Double
         if hw < 0.995 {
             deviceBoostMultipliers[uid] = 1.0

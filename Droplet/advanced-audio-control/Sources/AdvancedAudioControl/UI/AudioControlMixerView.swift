@@ -194,6 +194,7 @@ private struct AudioControlShelfSlidersContent: View {
                     isBoostMode: engine.isBoostMode,
                     isEQMode: false,
                     onSelect: { engine.selectOutputDevice(device.uid) },
+                    onPreviewVolume: { engine.previewDeviceVolume(device.uid, isInput: false, to: $0) },
                     onSetVolume: { engine.setDeviceVolume(device.uid, isInput: false, to: $0) },
                     onSetGlobalMaster: { engine.setGlobalMaster(deviceUID: device.uid) },
                     onToggleMute: { engine.toggleDeviceMute(device.uid, isInput: false) },
@@ -221,6 +222,7 @@ private struct AudioControlShelfSlidersContent: View {
                     isBoostMode: engine.isBoostMode,
                     isEQMode: false,
                     isSelectedForEQ: false,
+                    onPreviewVolume: { engine.previewAppVolume(pid: app.id, gain: $0) },
                     onSetVolume: { engine.setAppVolume(pid: app.id, gain: $0) },
                     onRouteToDevice: { engine.setAppRoute(pid: app.id, deviceUID: $0) },
                     onToggleMute: { engine.toggleAppMute(pid: app.id) },
@@ -599,6 +601,9 @@ private struct AudioControlMixerContent: View {
                                 engine.selectOutputDevice(device.uid)
                             }
                         },
+                        onPreviewVolume: { nextGain in
+                            engine.previewDeviceVolume(device.uid, isInput: device.isInput, to: nextGain)
+                        },
                         onSetVolume: { nextGain in
                             engine.setDeviceVolume(device.uid, isInput: device.isInput, to: nextGain)
                         },
@@ -846,6 +851,9 @@ private struct AudioControlMixerContent: View {
                         isBoostMode: engine.isBoostMode,
                         isEQMode: engine.isEQMode,
                         isSelectedForEQ: isSelectedEQ,
+                        onPreviewVolume: { nextGain in
+                            engine.previewAppVolume(pid: app.id, gain: nextGain)
+                        },
                         onSetVolume: { nextGain in
                             engine.setAppVolume(pid: app.id, gain: nextGain)
                         },
@@ -876,6 +884,9 @@ private struct AudioControlMixerContent: View {
                             appID: app.id,
                             eq: app.eq,
                             isPreview: isPreview,
+                            onPreviewEQ: { nextEQ in
+                                engine.previewAppEQ(pid: app.id, eq: nextEQ)
+                            },
                             onUpdateEQ: { nextEQ in
                                 engine.setAppEQ(pid: app.id, eq: nextEQ)
                             },
@@ -925,6 +936,7 @@ private struct DeviceVolumeSliderPill: View {
     let isBoostMode: Bool
     let isEQMode: Bool
     let onSelect: () -> Void
+    let onPreviewVolume: (Double) -> Void
     let onSetVolume: (Double) -> Void
     let onSetGlobalMaster: () -> Void
     let onToggleMute: () -> Void
@@ -932,6 +944,7 @@ private struct DeviceVolumeSliderPill: View {
     var onOpenExpanded: (() -> Void)? = nil
 
     @State private var isDragging = false
+    @State private var dragVolume: Double? = nil
 
     private struct TransitionKey: Equatable {
         let isBoostMode: Bool
@@ -941,16 +954,27 @@ private struct DeviceVolumeSliderPill: View {
         let isBoostedOver100: Bool
     }
 
+    private var displayedVolume: Double {
+        dragVolume ?? device.volume
+    }
+
     private var isEffectivelyMuted: Bool {
-        device.isMuted || (isGlobalMuted && (isActive || isGlobalMaster))
+        if let dragVolume {
+            return dragVolume <= 0.001
+        }
+        return device.isMuted || (isGlobalMuted && (isActive || isGlobalMaster))
     }
 
     private var sliderFraction: Double {
-        DropletBoostScaler.sliderPosition(forGain: isEffectivelyMuted ? 0 : device.volume, boostMode: isBoostMode)
+        DropletBoostScaler.sliderPosition(forGain: isEffectivelyMuted ? 0 : displayedVolume, boostMode: isBoostMode)
     }
 
     private var isBoostedOver100: Bool {
-        isBoostMode && DropletBoostScaler.isBoosted(device.volume) && !isEffectivelyMuted
+        isBoostMode && DropletBoostScaler.isBoosted(displayedVolume) && !isEffectivelyMuted
+    }
+
+    private var displayedPercentage: Int {
+        isEffectivelyMuted ? 0 : Int((min(max(displayedVolume, 0), DropletBoostScaler.boostMax) * 100).rounded())
     }
 
     private var transitionKey: TransitionKey {
@@ -979,24 +1003,33 @@ private struct DeviceVolumeSliderPill: View {
     var body: some View {
         GeometryReader { geo in
             let totalWidth = max(geo.size.width, 1)
-            let fillWidth = totalWidth * sliderFraction
             let midX = totalWidth * DropletBoostScaler.midpointPosition
-            let standardFillWidth = isBoostedOver100 ? midX : fillWidth
-            let boostedSegmentWidth = isBoostedOver100 ? max(0, fillWidth - midX) : 0
+            let standardFillFraction = isBoostedOver100 ? DropletBoostScaler.midpointPosition : sliderFraction
+            let boostedHalfFraction = isBoostedOver100
+                ? min(max((sliderFraction - DropletBoostScaler.midpointPosition) * 2.0, 0), 1)
+                : 0
 
             ZStack(alignment: .leading) {
                 Capsule(style: .continuous)
                     .fill(trackBackgroundColor)
+                    .animation(DroppyAnimation.state, value: transitionKey)
 
+                // GPU-accelerated scaleEffect fill smoothly glides on drag, click, boost, mute & hardware keys
                 Rectangle()
                     .fill(isActive ? Color.white : Color.white.opacity(isBoostedOver100 ? 0.32 : 0.26))
-                    .frame(width: max(0, standardFillWidth))
+                    .scaleEffect(x: max(standardFillFraction, 0.0001), y: 1, anchor: .leading)
+                    .opacity(standardFillFraction > 0.0005 ? 1 : 0)
+                    .animation(DroppyAnimation.state, value: standardFillFraction)
+                    .animation(DroppyAnimation.state, value: transitionKey)
 
                 Rectangle()
                     .fill(AudioMixerPalette.boostAmberFill)
-                    .frame(width: boostedSegmentWidth)
+                    .frame(width: totalWidth * 0.5)
+                    .scaleEffect(x: max(boostedHalfFraction, 0.0001), y: 1, anchor: .leading)
                     .offset(x: midX)
                     .opacity(isBoostedOver100 ? 1 : 0)
+                    .animation(DroppyAnimation.state, value: boostedHalfFraction)
+                    .animation(DroppyAnimation.state, value: isBoostedOver100)
 
                 // Crisp vertical white 100% reference midpoint line fades smoothly in/out on Boost & Mute transitions
                 Rectangle()
@@ -1004,16 +1037,19 @@ private struct DeviceVolumeSliderPill: View {
                     .frame(width: 1.5, height: geo.size.height)
                     .offset(x: midX - 0.75)
                     .opacity(isBoostMode && !isEQMode ? (isEffectivelyMuted ? 0.30 : 0.92) : 0)
+                    .animation(DroppyAnimation.state, value: transitionKey)
                     .allowsHitTesting(false)
 
-                // Split-contrast masked labels for crisp readability at any active slider position
+                // Split-contrast masked labels move in lockstep on the GPU with the white active fill
                 if isActive {
                     deviceRowForeground(isDarkInk: false)
                         .overlay(alignment: .leading) {
                             deviceRowForeground(isDarkInk: true)
                                 .mask(alignment: .leading) {
                                     Rectangle()
-                                        .frame(width: max(0, standardFillWidth))
+                                        .scaleEffect(x: max(standardFillFraction, 0.0001), y: 1, anchor: .leading)
+                                        .opacity(standardFillFraction > 0.0005 ? 1 : 0)
+                                        .animation(DroppyAnimation.state, value: standardFillFraction)
                                 }
                                 .allowsHitTesting(false)
                         }
@@ -1021,23 +1057,26 @@ private struct DeviceVolumeSliderPill: View {
                     deviceRowForeground(isDarkInk: false)
                 }
             }
-            .animation(isDragging ? nil : DroppyAnimation.state, value: transitionKey)
             .clipShape(Capsule(style: .continuous))
             .contentShape(Capsule(style: .continuous))
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        if abs(value.translation.width) > 3 {
+                        if abs(value.translation.width) > 3 || isDragging {
                             isDragging = true
                             let rawRatio = min(max(value.location.x / totalWidth, 0), 1)
                             let ratio = rawRatio < 0.015 ? 0 : rawRatio
                             let nextGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
-                            onSetVolume(nextGain)
+                            dragVolume = nextGain
+                            onPreviewVolume(nextGain)
                         }
                     }
                     .onEnded { value in
                         if isDragging {
+                            let finalGain = dragVolume ?? device.volume
                             isDragging = false
+                            onSetVolume(finalGain)
+                            dragVolume = nil
                         } else if abs(value.translation.width) <= 3 {
                             onSelect()
                         }
@@ -1097,10 +1136,11 @@ private struct DeviceVolumeSliderPill: View {
                             .foregroundStyle(AudioMixerPalette.muteRed)
                             .transition(DroppyTransition.element)
                     } else if isBoostedOver100 {
-                        Text(DropletBoostScaler.percentageText(forGain: device.volume))
+                        Text("\(displayedPercentage)%")
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(AudioMixerPalette.boostAmberText)
-                            .contentTransition(.numericText())
+                            .contentTransition(.numericText(value: Double(displayedPercentage)))
+                            .animation(DroppyAnimation.hoverQuick, value: displayedPercentage)
                             .transition(DroppyTransition.element)
                     }
                 }
@@ -1109,14 +1149,15 @@ private struct DeviceVolumeSliderPill: View {
                     .foregroundStyle(isDarkInk ? Color.black.opacity(0.88) : Color.white.opacity(0.92))
             }
         } else {
-            Text(isEffectivelyMuted ? "0%" : DropletBoostScaler.percentageText(forGain: device.volume))
+            Text("\(displayedPercentage)%")
                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
                 .foregroundStyle(
                     isEffectivelyMuted
                         ? AudioMixerPalette.muteRed.opacity(0.85)
                         : (isBoostedOver100 ? AudioMixerPalette.boostAmberText : Color.white.opacity(0.76))
                 )
-                .contentTransition(.numericText())
+                .contentTransition(.numericText(value: Double(displayedPercentage)))
+                .animation(DroppyAnimation.hoverQuick, value: displayedPercentage)
         }
     }
 
@@ -1303,6 +1344,7 @@ private struct AppVolumeSliderPill: View {
     let isBoostMode: Bool
     let isEQMode: Bool
     let isSelectedForEQ: Bool
+    let onPreviewVolume: (Double) -> Void
     let onSetVolume: (Double) -> Void
     let onRouteToDevice: (String?) -> Void
     let onToggleMute: () -> Void
@@ -1311,6 +1353,7 @@ private struct AppVolumeSliderPill: View {
     var onOpenExpanded: (() -> Void)? = nil
 
     @State private var isDragging = false
+    @State private var dragGain: Double? = nil
 
     private struct TransitionKey: Equatable {
         let isBoostMode: Bool
@@ -1320,16 +1363,27 @@ private struct AppVolumeSliderPill: View {
         let isBoostedOver100: Bool
     }
 
+    private var displayedGain: Double {
+        dragGain ?? app.gain
+    }
+
     private var isEffectivelyMuted: Bool {
-        app.isMuted || isGlobalMuted
+        if let dragGain {
+            return isGlobalMuted || dragGain <= 0.001
+        }
+        return app.isMuted || isGlobalMuted
     }
 
     private var sliderFraction: Double {
-        DropletBoostScaler.sliderPosition(forGain: isEffectivelyMuted ? 0 : app.gain, boostMode: isBoostMode)
+        DropletBoostScaler.sliderPosition(forGain: isEffectivelyMuted ? 0 : displayedGain, boostMode: isBoostMode)
     }
 
     private var isBoostedOver100: Bool {
-        isBoostMode && DropletBoostScaler.isBoosted(app.gain) && !isEffectivelyMuted
+        isBoostMode && DropletBoostScaler.isBoosted(displayedGain) && !isEffectivelyMuted
+    }
+
+    private var displayedPercentage: Int {
+        isEffectivelyMuted ? 0 : Int((min(max(displayedGain, 0), DropletBoostScaler.boostMax) * 100).rounded())
     }
 
     private var transitionKey: TransitionKey {
@@ -1355,30 +1409,39 @@ private struct AppVolumeSliderPill: View {
     var body: some View {
         GeometryReader { geo in
             let totalWidth = max(geo.size.width, 1)
-            let fillWidth = totalWidth * sliderFraction
             let midX = totalWidth * DropletBoostScaler.midpointPosition
-            let standardFillWidth = isSelectedForEQ
-                ? fillWidth
-                : (isBoostedOver100 ? midX : fillWidth)
-            let boostedSegmentWidth = (!isSelectedForEQ && isBoostedOver100) ? max(0, fillWidth - midX) : 0
+            let standardFillFraction = isSelectedForEQ
+                ? sliderFraction
+                : (isBoostedOver100 ? DropletBoostScaler.midpointPosition : sliderFraction)
+            let boostedHalfFraction = (!isSelectedForEQ && isBoostedOver100)
+                ? min(max((sliderFraction - DropletBoostScaler.midpointPosition) * 2.0, 0), 1)
+                : 0
 
             ZStack(alignment: .leading) {
                 Capsule(style: .continuous)
                     .fill(trackBackgroundColor)
+                    .animation(DroppyAnimation.state, value: transitionKey)
 
+                // GPU-accelerated scaleEffect fill smoothly glides on click, drag, boost, mute & external updates
                 Rectangle()
                     .fill(
                         isSelectedForEQ
                             ? AudioMixerPalette.eqBlue
                             : Color.white.opacity(isBoostedOver100 ? 0.30 : 0.24)
                     )
-                    .frame(width: max(0, standardFillWidth))
+                    .scaleEffect(x: max(standardFillFraction, 0.0001), y: 1, anchor: .leading)
+                    .opacity(standardFillFraction > 0.0005 ? 1 : 0)
+                    .animation(DroppyAnimation.state, value: standardFillFraction)
+                    .animation(DroppyAnimation.state, value: transitionKey)
 
                 Rectangle()
                     .fill(AudioMixerPalette.boostAmberFill)
-                    .frame(width: boostedSegmentWidth)
+                    .frame(width: totalWidth * 0.5)
+                    .scaleEffect(x: max(boostedHalfFraction, 0.0001), y: 1, anchor: .leading)
                     .offset(x: midX)
                     .opacity(!isSelectedForEQ && isBoostedOver100 ? 1 : 0)
+                    .animation(DroppyAnimation.state, value: boostedHalfFraction)
+                    .animation(DroppyAnimation.state, value: transitionKey)
 
                 // Crisp vertical white 100% reference line fades smoothly in/out on Boost & Mute transitions
                 Rectangle()
@@ -1386,6 +1449,7 @@ private struct AppVolumeSliderPill: View {
                     .frame(width: 1.5, height: geo.size.height)
                     .offset(x: midX - 0.75)
                     .opacity(isBoostMode && !isEQMode ? (isEffectivelyMuted ? 0.30 : 0.92) : 0)
+                    .animation(DroppyAnimation.state, value: transitionKey)
                     .allowsHitTesting(false)
 
                 HStack(spacing: 8) {
@@ -1410,20 +1474,25 @@ private struct AppVolumeSliderPill: View {
                 .padding(.leading, 8)
                 .padding(.trailing, 10)
             }
-            .animation(isDragging ? nil : DroppyAnimation.state, value: transitionKey)
             .clipShape(Capsule(style: .continuous))
             .contentShape(Capsule(style: .continuous))
             .gesture(
-                DragGesture(minimumDistance: 2)
+                DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         isDragging = true
                         let rawRatio = min(max(value.location.x / totalWidth, 0), 1)
                         let ratio = rawRatio < 0.015 ? 0 : rawRatio
                         let nextGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
-                        onSetVolume(nextGain)
+                        dragGain = nextGain
+                        onPreviewVolume(nextGain)
                     }
-                    .onEnded { _ in
+                    .onEnded { value in
+                        let rawRatio = min(max(value.location.x / totalWidth, 0), 1)
+                        let ratio = rawRatio < 0.015 ? 0 : rawRatio
+                        let finalGain = dragGain ?? DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
                         isDragging = false
+                        onSetVolume(finalGain)
+                        dragGain = nil
                     }
             )
         }
@@ -1467,14 +1536,15 @@ private struct AppVolumeSliderPill: View {
                 }
                 .help("\(indicator.accessibilityLabel) — Click to change output")
 
-                Text(isEffectivelyMuted ? "0%" : DropletBoostScaler.percentageText(forGain: app.gain))
+                Text("\(displayedPercentage)%")
                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
                     .foregroundStyle(
                         isEffectivelyMuted
                             ? AudioMixerPalette.muteRed.opacity(0.85)
                             : (isBoostedOver100 ? AudioMixerPalette.boostAmberText : Color.white.opacity(0.78))
                     )
-                    .contentTransition(.numericText())
+                    .contentTransition(.numericText(value: Double(displayedPercentage)))
+                    .animation(DroppyAnimation.hoverQuick, value: displayedPercentage)
                     .frame(minWidth: 34, alignment: .trailing)
             }
         }
@@ -1548,6 +1618,7 @@ private struct InlineThreeBandEqualizerView: View {
     let appID: pid_t
     let eq: DropletThreeBandEQ
     let isPreview: Bool
+    let onPreviewEQ: (DropletThreeBandEQ) -> Void
     let onUpdateEQ: (DropletThreeBandEQ) -> Void
     let onReset: () -> Void
 
@@ -1576,20 +1647,26 @@ private struct InlineThreeBandEqualizerView: View {
     @State private var activeBand: Band?
     @State private var hoveredBand: Band?
     @State private var isResetHovered = false
+    @State private var dragEQ: DropletThreeBandEQ? = nil
 
     private let plotHorizontalInset: CGFloat = 12
     private let verticalInset: CGFloat = 18
 
+    private var displayedEQ: DropletThreeBandEQ {
+        dragEQ ?? eq
+    }
+
     private func gain(for band: Band) -> Double {
+        let current = displayedEQ
         switch band {
-        case .low: return eq.lowDB
-        case .mid: return eq.midDB
-        case .high: return eq.highDB
+        case .low: return current.lowDB
+        case .mid: return current.midDB
+        case .high: return current.highDB
         }
     }
 
-    private func setGain(_ db: Double, for band: Band) {
-        var next = eq
+    private func makeUpdatedEQ(_ db: Double, for band: Band) -> DropletThreeBandEQ {
+        var next = displayedEQ
         next.isEnabled = true
         let clamped = DropletThreeBandEQ.clamp(db)
         switch band {
@@ -1597,6 +1674,18 @@ private struct InlineThreeBandEqualizerView: View {
         case .mid: next.midDB = clamped
         case .high: next.highDB = clamped
         }
+        return next
+    }
+
+    private func previewGain(_ db: Double, for band: Band) {
+        let next = makeUpdatedEQ(db, for: band)
+        dragEQ = next
+        onPreviewEQ(next)
+    }
+
+    private func commitGain(_ db: Double, for band: Band) {
+        let next = makeUpdatedEQ(db, for: band)
+        dragEQ = nil
         onUpdateEQ(next)
     }
 
@@ -1644,13 +1733,48 @@ private struct InlineThreeBandEqualizerView: View {
                     let height = max(geo.size.height, 1)
 
                     ZStack {
-                        // Drives live FFT waveform at 60fps strictly while mounted (zero objectWillChange churn!)
+                        // Static backdrop (MID zone + 3 dashed guides) — drawn once per resize, never 60x/sec
+                        Canvas { ctx, size in
+                            drawEQBackdrop(in: &ctx, size: size)
+                        }
+                        .allowsHitTesting(false)
+
+                        // Live 60fps vDSP FFT waveform only (single batched GPU Path fill, zero curve/backdrop churn)
                         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPreview)) { _ in
                             let liveSpectrum = engine.liveSpectrumValues(for: appID, isPreview: isPreview)
                             Canvas { ctx, size in
-                                drawEQGraph(in: &ctx, size: size, spectrum: liveSpectrum)
+                                drawEQWaveform(in: &ctx, size: size, spectrum: liveSpectrum)
                             }
                         }
+                        .allowsHitTesting(false)
+
+                        // Animatable EQ curve locked 1:1 to the exact same DroppyAnimation.state spring as the 3 handles
+                        let curveShape = EQCurveShape(
+                            lowDB: displayedEQ.lowDB,
+                            midDB: displayedEQ.midDB,
+                            highDB: displayedEQ.highDB,
+                            plotHorizontalInset: plotHorizontalInset,
+                            verticalInset: verticalInset
+                        )
+                        curveShape
+                            .stroke(
+                                AudioMixerPalette.eqCardCharcoal.opacity(0.92),
+                                style: Self.curveBackingStyle
+                            )
+                            .animation(DroppyAnimation.state, value: displayedEQ)
+                            .allowsHitTesting(false)
+
+                        curveShape
+                            .stroke(
+                                LinearGradient(
+                                    gradient: Self.curveGradient,
+                                    startPoint: UnitPoint(x: 0.5, y: verticalInset / height),
+                                    endPoint: UnitPoint(x: 0.5, y: max((height - verticalInset) / height, 0.01))
+                                ),
+                                style: Self.curveStrokeStyle
+                            )
+                            .animation(DroppyAnimation.state, value: displayedEQ)
+                            .allowsHitTesting(false)
 
                         // Three 1:1 Apple AirPods EQ handles (solid colored dot resting -> Liquid Glass orb when pressed)
                         ForEach(Band.allCases, id: \.self) { band in
@@ -1669,6 +1793,7 @@ private struct InlineThreeBandEqualizerView: View {
                             .frame(width: 34, height: 34) // generous hit target without visual halo
                             .contentShape(Circle())
                             .position(x: handleX, y: handleY)
+                            .animation(DroppyAnimation.state, value: handleY)
                             .onHover { hovering in
                                 hoveredBand = hovering ? band : (hoveredBand == band ? nil : hoveredBand)
                             }
@@ -1679,15 +1804,17 @@ private struct InlineThreeBandEqualizerView: View {
                                             activeBand = band
                                         }
                                         let nextDB = db(forY: value.location.y, in: height)
-                                        setGain(nextDB, for: band)
+                                        previewGain(nextDB, for: band)
                                     }
-                                    .onEnded { _ in
+                                    .onEnded { value in
+                                        let nextDB = db(forY: value.location.y, in: height)
                                         activeBand = nil
+                                        commitGain(nextDB, for: band)
                                     }
                             )
                             .onTapGesture(count: 2) {
                                 withAnimation(DroppyAnimation.state) {
-                                    setGain(0, for: band)
+                                    commitGain(0, for: band)
                                 }
                             }
                             .help("\(band.title): \(formattedDB(bandDB)) (double-click to reset)")
@@ -1733,24 +1860,25 @@ private struct InlineThreeBandEqualizerView: View {
 
                 Button {
                     withAnimation(DroppyAnimation.state) {
+                        dragEQ = nil
                         onReset()
                     }
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(
-                            eq.isFlat
+                            displayedEQ.isFlat
                                 ? Color.white.opacity(0.45)
                                 : (isResetHovered ? Color.white : Color.white.opacity(0.84))
                         )
                         .frame(width: 24, height: 24)
                         .background(
                             Circle()
-                                .fill(Color.white.opacity(isResetHovered && !eq.isFlat ? 0.18 : 0.11))
+                                .fill(Color.white.opacity(isResetHovered && !displayedEQ.isFlat ? 0.18 : 0.11))
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(eq.isFlat)
+                .disabled(displayedEQ.isFlat)
                 .onHover { isResetHovered = $0 }
                 .help("Reset LOW, MID, and HIGH bands to 0 dB")
                 .accessibilityLabel("Reset Equalizer")
@@ -1819,20 +1947,12 @@ private struct InlineThreeBandEqualizerView: View {
     private static let curveBackingStyle = StrokeStyle(lineWidth: 6.0, lineCap: .round, lineJoin: .round)
     private static let curveStrokeStyle = StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
 
-    private func drawEQGraph(in ctx: inout GraphicsContext, size: CGSize, spectrum: [Double]) {
+    private func drawEQBackdrop(in ctx: inout GraphicsContext, size: CGSize) {
         let w = size.width
         let h = size.height
-        let midY = h * 0.5
-        let plotLeft = plotHorizontalInset
-        let plotRight = max(w - plotHorizontalInset, plotLeft + 1)
-
         let lowX = Band.low.normalizedX * w
         let midX = Band.mid.normalizedX * w
         let highX = Band.high.normalizedX * w
-
-        let pLow = CGPoint(x: lowX, y: yPosition(forDB: eq.lowDB, in: h))
-        let pMid = CGPoint(x: midX, y: yPosition(forDB: eq.midDB, in: h))
-        let pHigh = CGPoint(x: highX, y: yPosition(forDB: eq.highDB, in: h))
 
         // 1. Subtle Vertical MID Zone Glow Band
         let zoneLeft = (lowX + midX) * 0.5
@@ -1862,8 +1982,16 @@ private struct InlineThreeBandEqualizerView: View {
             ),
             style: Self.dashStyle
         )
+    }
 
-        // 3. Live 52-Bar Mirrored Multicolor Spectrum batched into ONE GPU fill call (52x fewer draw calls)
+    private func drawEQWaveform(in ctx: inout GraphicsContext, size: CGSize, spectrum: [Double]) {
+        let w = size.width
+        let h = size.height
+        let midY = h * 0.5
+        let plotLeft = plotHorizontalInset
+        let plotRight = max(w - plotHorizontalInset, plotLeft + 1)
+
+        // Live 52-Bar Mirrored Multicolor Spectrum batched into ONE GPU fill call (52x fewer draw calls)
         let barCount = DropletThreeBandEQ.spectrumBarCount
         let plotWidth = max(plotRight - plotLeft, 1)
         let targetBarWidth: CGFloat = 2.8
@@ -1907,8 +2035,48 @@ private struct InlineThreeBandEqualizerView: View {
                 )
             )
         }
+    }
 
-        // 4. Exact-Intersection EQ Curve (Flat Inset Left/Right Shelves + Horizontal-Tangent Cubics)
+    private func formattedDB(_ db: Double) -> String {
+        let rounded = (db * 2).rounded() / 2
+        if abs(rounded) < 0.05 { return "0.0 dB" }
+        return rounded > 0 ? String(format: "+%.1f dB", rounded) : String(format: "%.1f dB", rounded)
+    }
+}
+
+/// Animatable EQ curve shape so the curve and all three handles spring-glide in 100% GPU lockstep.
+private struct EQCurveShape: Shape {
+    var lowDB: Double
+    var midDB: Double
+    var highDB: Double
+    let plotHorizontalInset: CGFloat
+    let verticalInset: CGFloat
+
+    var animatableData: AnimatablePair<Double, AnimatablePair<Double, Double>> {
+        get { AnimatablePair(lowDB, AnimatablePair(midDB, highDB)) }
+        set {
+            lowDB = newValue.first
+            midDB = newValue.second.first
+            highDB = newValue.second.second
+        }
+    }
+
+    private func yPos(forDB db: Double, in height: CGFloat) -> CGFloat {
+        let usable = max(height - verticalInset * 2, 1)
+        let normalized = (DropletThreeBandEQ.maxDB - db) / (DropletThreeBandEQ.maxDB - DropletThreeBandEQ.minDB)
+        return verticalInset + CGFloat(normalized) * usable
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let plotLeft = plotHorizontalInset
+        let plotRight = max(w - plotHorizontalInset, plotLeft + 1)
+
+        let pLow = CGPoint(x: 0.20 * w, y: yPos(forDB: lowDB, in: h))
+        let pMid = CGPoint(x: 0.50 * w, y: yPos(forDB: midDB, in: h))
+        let pHigh = CGPoint(x: 0.80 * w, y: yPos(forDB: highDB, in: h))
+
         var curvePath = Path()
         curvePath.move(to: CGPoint(x: plotLeft, y: pLow.y))
         curvePath.addLine(to: pLow)
@@ -1928,27 +2096,7 @@ private struct InlineThreeBandEqualizerView: View {
         )
 
         curvePath.addLine(to: CGPoint(x: plotRight, y: pHigh.y))
-
-        ctx.stroke(
-            curvePath,
-            with: .color(AudioMixerPalette.eqCardCharcoal.opacity(0.92)),
-            style: Self.curveBackingStyle
-        )
-        ctx.stroke(
-            curvePath,
-            with: .linearGradient(
-                Self.curveGradient,
-                startPoint: CGPoint(x: 0, y: verticalInset),
-                endPoint: CGPoint(x: 0, y: h - verticalInset)
-            ),
-            style: Self.curveStrokeStyle
-        )
-    }
-
-    private func formattedDB(_ db: Double) -> String {
-        let rounded = (db * 2).rounded() / 2
-        if abs(rounded) < 0.05 { return "0.0 dB" }
-        return rounded > 0 ? String(format: "+%.1f dB", rounded) : String(format: "%.1f dB", rounded)
+        return curvePath
     }
 }
 
