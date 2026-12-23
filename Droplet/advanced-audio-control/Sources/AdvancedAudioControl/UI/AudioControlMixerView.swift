@@ -82,6 +82,12 @@ struct AudioControlShelfWidget: View {
                 onOpenExpanded: onOpenExpanded
             )
         }
+        .onAppear {
+            if !layout.isPreview { engine.beginObservingSurface() }
+        }
+        .onDisappear {
+            if !layout.isPreview { engine.endObservingSurface() }
+        }
     }
 }
 
@@ -251,6 +257,12 @@ struct AudioControlExpandedView: View {
             .padding(.top, layout.isWrapped ? 0 : 8)
             .padding(.bottom, layout.isWrapped ? 0 : 8)
         }
+        .onAppear {
+            if !context.isPreview { engine.beginObservingSurface() }
+        }
+        .onDisappear {
+            if !context.isPreview { engine.endObservingSurface() }
+        }
     }
 }
 
@@ -368,19 +380,15 @@ private struct AudioControlMixerContent: View {
         case .top:
             VStack(alignment: .leading, spacing: layout.metrics.rowSpacing) {
                 topMasterControlBar
-                modeTransitionedDevices
-                appsSliderSection
+                modeTransitionedBody
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
 
         case .bottomRightFloating:
             ZStack(alignment: .bottomTrailing) {
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        modeTransitionedDevices
-                        appsSliderSection
-                    }
-                    .padding(.bottom, 34)
+                    modeTransitionedBody
+                        .padding(.bottom, 34)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .mask {
@@ -399,13 +407,18 @@ private struct AudioControlMixerContent: View {
         }
     }
 
-    private var modeTransitionedDevices: some View {
+    private var modeTransitionedBody: some View {
         ZStack(alignment: .top) {
-            deviceSelectorSection
-                .id(engine.selectedControlTab)
-                .transition(.audioModeBlurFade)
+            VStack(alignment: .leading, spacing: layout.metrics.rowSpacing) {
+                deviceSelectorSection
+                if engine.selectedControlTab == .output {
+                    appsSliderSection
+                }
+            }
+            .id(engine.selectedControlTab)
+            .transition(.audioModeBlurFade)
         }
-        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: engine.selectedControlTab)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: engine.selectedControlTab)
     }
 
     // MARK: 1. Top Master Control Bar (Pushed Up Beside the Notch When Wrapped)
@@ -456,7 +469,7 @@ private struct AudioControlMixerContent: View {
             ))
             .animation(DroppyAnimation.state, value: engine.isGlobalMuted)
             .animation(DroppyAnimation.state, value: engine.selectedControlTab)
-            .dropletContextMenu("Speaker Output") {
+            .dropletContextMenu("Output") {
                 [
                     DropletLiquidMenuItem(
                         title: engine.isGlobalMuted ? "Unmute Global Output" : "Mute Global Output",
@@ -491,10 +504,10 @@ private struct AudioControlMixerContent: View {
             ))
             .animation(DroppyAnimation.state, value: engine.isMicMuted)
             .animation(DroppyAnimation.state, value: engine.selectedControlTab)
-            .dropletContextMenu("Microphone Input") {
+            .dropletContextMenu("Mic") {
                 [
                     DropletLiquidMenuItem(
-                        title: engine.isMicMuted ? "Unmute Microphone" : "Mute Microphone",
+                        title: engine.isMicMuted ? "Unmute Mic" : "Mute Mic",
                         systemImage: engine.isMicMuted ? "mic.fill" : "mic.slash.fill",
                         action: {
                             withAnimation(DroppyAnimation.state) {
@@ -504,8 +517,8 @@ private struct AudioControlMixerContent: View {
                     )
                 ]
             }
-            .help(engine.isMicMuted ? "Microphone Muted — Click to unmute" : "Input devices (right-click to mute)")
-            .accessibilityLabel(engine.isMicMuted ? "Microphone muted" : "Input devices")
+            .help(engine.isMicMuted ? "Mic muted — Click to unmute" : "Mic inputs (right-click to mute)")
+            .accessibilityLabel(engine.isMicMuted ? "Mic muted" : "Mic inputs")
         }
     }
 

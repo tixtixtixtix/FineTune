@@ -93,7 +93,7 @@ struct AudioControlSettingsPane: View {
                     }
                     DropletControlRow(
                         title: "Keyboard shortcuts",
-                        infoTip: "Assign global shortcuts to open Advanced Audio Control, toggle Global Mute, toggle Microphone Mute, or toggle 200% Boost Mode."
+                        infoTip: "Assign global shortcuts to open Advanced Audio Control, toggle Global Mute, toggle Mic Mute, or toggle 200% Boost Mode."
                     ) {
                         Button("Configure shortcuts") {
                             onOpenShortcuts()
@@ -116,6 +116,8 @@ struct AudioControlSettingsPane: View {
                 }
             }
         }
+        .onAppear { engine.beginObservingSurface() }
+        .onDisappear { engine.endObservingSurface() }
     }
 }
 
@@ -249,6 +251,13 @@ struct PreferredDevicesSettingsPage: View {
                 }
                 .padding(.top, 4)
             }
+        }
+        .onAppear {
+            engine.beginObservingSurface()
+            engine.refreshAllDevices(triggerPreferredSwitch: false)
+        }
+        .onDisappear {
+            engine.endObservingSurface()
         }
     }
 }

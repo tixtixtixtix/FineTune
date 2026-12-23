@@ -23,8 +23,6 @@ public struct DropletAudioDevice: Identifiable, Hashable, Sendable {
 
     public var symbolName: String {
         if isInput {
-            if isBuiltIn { return "mic.fill" }
-            if isBluetooth { return "headphones" }
             return "mic.fill"
         }
         if isBuiltIn && !isHeadphones {
@@ -219,6 +217,16 @@ public struct DropletPreferredDeviceEntry: Identifiable, Hashable, Sendable {
 }
 
 public enum DropletPreferredDeviceResolver: Sendable {
+    private static func hardwareBaseUID(_ uid: String) -> String? {
+        if uid.hasSuffix(":output") {
+            return String(uid.dropLast(":output".count))
+        }
+        if uid.hasSuffix(":input") {
+            return String(uid.dropLast(":input".count))
+        }
+        return nil
+    }
+
     public static func resolveHighestPriority(
         autoSwitchEnabled: Bool,
         priorityOrder: [String],
@@ -229,10 +237,20 @@ public enum DropletPreferredDeviceResolver: Sendable {
         guard autoSwitchEnabled else { return nil }
         let byUID = Dictionary(connectedDevices.map { ($0.uid, $0) }, uniquingKeysWith: { _, latest in latest })
         for uid in priorityOrder {
-            guard uid != excludedUID,
-                  let device = byUID[uid],
-                  isAlive(device.deviceID) else { continue }
-            return device
+            guard uid != excludedUID else { continue }
+            if let device = byUID[uid], isAlive(device.deviceID) {
+                return device
+            }
+            // Fallback for Bluetooth devices whose `:output`/`:input` suffix format varies across profiles
+            let targetBase = hardwareBaseUID(uid) ?? uid
+            if targetBase.contains("-"),
+               let match = connectedDevices.first(where: { dev in
+                   guard dev.uid != excludedUID, isAlive(dev.deviceID) else { return false }
+                   let devBase = hardwareBaseUID(dev.uid) ?? dev.uid
+                   return devBase.caseInsensitiveCompare(targetBase) == .orderedSame
+               }) {
+                return match
+            }
         }
         return connectedDevices.first { $0.uid != excludedUID && isAlive($0.deviceID) }
     }

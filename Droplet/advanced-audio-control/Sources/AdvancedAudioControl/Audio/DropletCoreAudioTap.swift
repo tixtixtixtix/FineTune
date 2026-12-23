@@ -411,6 +411,12 @@ final class DropletCoreAudioTap {
 
     var peakLevel: Float { renderState.peakLevel }
 
+    var isActive: Bool {
+        tapID != AudioObjectID(kAudioObjectUnknown)
+            && aggregateDeviceID != AudioDeviceID(kAudioObjectUnknown)
+            && ioProcID != nil
+    }
+
     /// Returns a lock-free snapshot of the 52 live vDSP FFT spectrum bars for this tapped app.
     func liveSpectrumSnapshot() -> [Double] {
         renderState.copySpectrum()
@@ -508,7 +514,7 @@ final class DropletCoreAudioTap {
     }
 
     func switchDevice(to newDeviceUID: String) throws {
-        guard newDeviceUID != targetDeviceUID else { return }
+        guard newDeviceUID != targetDeviceUID || !isActive else { return }
         targetDeviceUID = newDeviceUID
         invalidate()
         try activate()

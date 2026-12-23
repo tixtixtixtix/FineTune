@@ -98,7 +98,7 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
 
         host.shortcuts.register(
             id: "toggle-mic-mute",
-            title: "Toggle Microphone Mute",
+            title: "Toggle Mic Mute",
             defaultShortcut: nil
         ) { [weak self] in
             withAnimation(DroppyAnimation.state) {
@@ -185,6 +185,12 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
             devicesHeight = CGFloat(deviceCount) * 36 + CGFloat(max(deviceCount - 1, 0)) * 6
         }
 
+        let unwrappedPadding: CGFloat = isWrapped ? 0 : 16
+        if engine.selectedControlTab == .input {
+            // Mic tab shows input devices cleanly without the playback Apps Slider below
+            return 34 + 8 + devicesHeight + unwrappedPadding
+        }
+
         let hasEQ = engine.isEQMode && engine.selectedEQAppID != nil
         let eqCardWidth = max(cardWidth - 14, 240)
         // InlineThreeBandEqualizerView: 10pt top + graph (width / 2.02) + 18pt labels + 10pt bottom + 7pt VStack gap
@@ -204,14 +210,13 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
         }
 
         // VStack(spacing: 8): header(34) + gap(8) + devices + gap(8) + Apps header(14+5) + card padding(14) + appsInner
-        let unwrappedPadding: CGFloat = isWrapped ? 0 : 16
         return 34 + 8 + devicesHeight + 8 + 19 + 14 + appsInnerHeight + unwrappedPadding
     }
 
     public var widgetDescriptors: [ShelfWidgetDescriptor] {
         let isWrapped = (host?.environment.notchGeometry.cutout ?? .notch) != .none
         let width = skinnyExpandedWidth
-        let soloHeight = min(max(exactMixerHeight(forWidth: width, isWrapped: isWrapped), 148), 520)
+        let soloHeight = min(max(exactMixerHeight(forWidth: width, isWrapped: isWrapped), 84), 520)
 
         let totalSplitSliders = engine.outputDevices.count + engine.apps.count
         let hasSplitDivider = !engine.outputDevices.isEmpty && !engine.apps.isEmpty
@@ -299,7 +304,7 @@ extension AdvancedAudioControlDroplet: ExpandedSurfaceHosting, ExpandedSurfacePr
         let desiredWidth = min(skinnyExpandedWidth, proposal.maximumSize.width)
         let effectiveCardWidth = max(desiredWidth, proposal.standardSize.width)
         let naturalHeight = exactMixerHeight(forWidth: effectiveCardWidth, isWrapped: isWrapped)
-        let desiredHeight = min(max(148, naturalHeight), proposal.maximumSize.height)
+        let desiredHeight = min(max(84, naturalHeight), proposal.maximumSize.height)
         return CGSize(width: desiredWidth, height: desiredHeight)
     }
 
