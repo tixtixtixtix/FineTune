@@ -82,6 +82,7 @@ struct AudioControlShelfWidget: View {
                 onOpenExpanded: onOpenExpanded
             )
         }
+        .textSelection(.disabled)
         .onAppear {
             if !layout.isPreview { engine.beginObservingSurface() }
         }
@@ -181,6 +182,8 @@ private struct AudioControlShelfSlidersContent: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
+        .textSelection(.disabled)
+        .background { NonIBeamCursorShield() }
     }
 
     private var slidersStack: some View {
@@ -256,6 +259,7 @@ struct AudioControlExpandedView: View {
                 controlsPlacement: .top
             )
         }
+        .textSelection(.disabled)
         .onAppear {
             if !context.isPreview { engine.beginObservingSurface() }
         }
@@ -379,35 +383,39 @@ private struct AudioControlMixerContent: View {
     }
 
     var body: some View {
-        switch controlsPlacement {
-        case .top:
-            VStack(alignment: .leading, spacing: layout.metrics.rowSpacing) {
-                topMasterControlBar
-                modeTransitionedBody
-            }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-
-        case .bottomRightFloating:
-            ZStack(alignment: .bottomTrailing) {
-                ScrollView(.vertical, showsIndicators: false) {
+        Group {
+            switch controlsPlacement {
+            case .top:
+                VStack(alignment: .leading, spacing: layout.metrics.rowSpacing) {
+                    topMasterControlBar
                     modeTransitionedBody
-                        .padding(.bottom, 34)
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+
+            case .bottomRightFloating:
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        modeTransitionedBody
+                            .padding(.bottom, 34)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .mask {
+                        ControlCenterButtonPocketMask(pocketWidth: 126, pocketHeight: 32)
+                    }
+
+                    // Small master controls docked cleanly in the bottom-right corner
+                    HStack(spacing: 8) {
+                        leftMasterControls
+                        rightMasterControls
+                    }
+                    .padding(.trailing, 4)
+                    .padding(.bottom, 4)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .mask {
-                    ControlCenterButtonPocketMask(pocketWidth: 126, pocketHeight: 32)
-                }
-
-                // Small master controls docked cleanly in the bottom-right corner
-                HStack(spacing: 8) {
-                    leftMasterControls
-                    rightMasterControls
-                }
-                .padding(.trailing, 4)
-                .padding(.bottom, 4)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+        .textSelection(.disabled)
+        .background { NonIBeamCursorShield() }
     }
 
     private var modeTransitionedBody: some View {
@@ -943,6 +951,7 @@ private struct DeviceVolumeSliderPill: View {
     let onToggleEQ: () -> Void
     var onOpenExpanded: (() -> Void)? = nil
 
+    @Environment(\.dropletWidgetLayout) private var widgetLayout
     @State private var isDragging = false
     @State private var dragVolume: Double? = nil
 
@@ -1009,81 +1018,103 @@ private struct DeviceVolumeSliderPill: View {
                 ? min(max((sliderFraction - DropletBoostScaler.midpointPosition) * 2.0, 0), 1)
                 : 0
 
+            let excludedEQRect: CGRect? = isEQMode
+                ? CGRect(x: max(0, totalWidth - 38), y: 4, width: 28, height: 28)
+                : nil
+
             ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(trackBackgroundColor)
-                    .animation(DroppyAnimation.state, value: transitionKey)
+                // Layer 1: Pure display visuals (non-interactive so text & scaled bars never steal clicks or cursors)
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(trackBackgroundColor)
+                        .animation(DroppyAnimation.state, value: transitionKey)
 
-                // GPU-accelerated scaleEffect fill smoothly glides on drag, click, boost, mute & hardware keys
-                Rectangle()
-                    .fill(isActive ? Color.white : Color.white.opacity(isBoostedOver100 ? 0.32 : 0.26))
-                    .scaleEffect(x: max(standardFillFraction, 0.0001), y: 1, anchor: .leading)
-                    .opacity(standardFillFraction > 0.0005 ? 1 : 0)
-                    .animation(DroppyAnimation.state, value: standardFillFraction)
-                    .animation(DroppyAnimation.state, value: transitionKey)
+                    // GPU-accelerated scaleEffect fill smoothly glides on drag, click, boost, mute & hardware keys
+                    Rectangle()
+                        .fill(isActive ? Color.white : Color.white.opacity(isBoostedOver100 ? 0.32 : 0.26))
+                        .scaleEffect(x: max(standardFillFraction, 0.0001), y: 1, anchor: .leading)
+                        .opacity(standardFillFraction > 0.0005 ? 1 : 0)
+                        .animation(DroppyAnimation.state, value: standardFillFraction)
+                        .animation(DroppyAnimation.state, value: transitionKey)
 
-                Rectangle()
-                    .fill(AudioMixerPalette.boostAmberFill)
-                    .frame(width: totalWidth * 0.5)
-                    .scaleEffect(x: max(boostedHalfFraction, 0.0001), y: 1, anchor: .leading)
-                    .offset(x: midX)
-                    .opacity(isBoostedOver100 ? 1 : 0)
-                    .animation(DroppyAnimation.state, value: boostedHalfFraction)
-                    .animation(DroppyAnimation.state, value: isBoostedOver100)
+                    Rectangle()
+                        .fill(AudioMixerPalette.boostAmberFill)
+                        .frame(width: totalWidth * 0.5)
+                        .scaleEffect(x: max(boostedHalfFraction, 0.0001), y: 1, anchor: .leading)
+                        .offset(x: midX)
+                        .opacity(isBoostedOver100 ? 1 : 0)
+                        .animation(DroppyAnimation.state, value: boostedHalfFraction)
+                        .animation(DroppyAnimation.state, value: isBoostedOver100)
 
-                // Crisp vertical white 100% reference midpoint line fades smoothly in/out on Boost & Mute transitions
-                Rectangle()
-                    .fill(Color.white)
-                    .frame(width: 1.5, height: geo.size.height)
-                    .offset(x: midX - 0.75)
-                    .opacity(isBoostMode && !isEQMode ? (isEffectivelyMuted ? 0.30 : 0.92) : 0)
-                    .animation(DroppyAnimation.state, value: transitionKey)
-                    .allowsHitTesting(false)
+                    // Crisp vertical white 100% reference midpoint line fades smoothly in/out on Boost & Mute transitions
+                    Rectangle()
+                        .fill(Color.white)
+                        .frame(width: 1.5, height: geo.size.height)
+                        .offset(x: midX - 0.75)
+                        .opacity(isBoostMode && !isEQMode ? (isEffectivelyMuted ? 0.30 : 0.92) : 0)
+                        .animation(DroppyAnimation.state, value: transitionKey)
 
-                // Split-contrast masked labels move in lockstep on the GPU with the white active fill
-                if isActive {
-                    deviceRowForeground(isDarkInk: false)
-                        .overlay(alignment: .leading) {
-                            deviceRowForeground(isDarkInk: true)
-                                .mask(alignment: .leading) {
-                                    Rectangle()
-                                        .scaleEffect(x: max(standardFillFraction, 0.0001), y: 1, anchor: .leading)
-                                        .opacity(standardFillFraction > 0.0005 ? 1 : 0)
-                                        .animation(DroppyAnimation.state, value: standardFillFraction)
-                                }
-                                .allowsHitTesting(false)
+                    // Split-contrast masked labels move in lockstep on the GPU with the white active fill
+                    if isActive {
+                        deviceRowForeground(isDarkInk: false)
+                            .overlay(alignment: .leading) {
+                                deviceRowForeground(isDarkInk: true)
+                                    .mask(alignment: .leading) {
+                                        Rectangle()
+                                            .scaleEffect(x: max(standardFillFraction, 0.0001), y: 1, anchor: .leading)
+                                            .opacity(standardFillFraction > 0.0005 ? 1 : 0)
+                                            .animation(DroppyAnimation.state, value: standardFillFraction)
+                                    }
+                            }
+                    } else {
+                        deviceRowForeground(isDarkInk: false)
+                    }
+                }
+                .allowsHitTesting(false)
+
+                // Layer 2: Full-capsule AppKit click/drag & cursor surface (zero I-beam leakage, first-click active)
+                PillSliderInteractionView(
+                    isInteractive: widgetLayout?.isInteractive ?? true,
+                    clickSelectsWhenInactive: !isActive,
+                    excludedButtonFrame: excludedEQRect,
+                    onPreviewRatio: { ratio in
+                        isDragging = true
+                        let nextGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
+                        dragVolume = nextGain
+                        onPreviewVolume(nextGain)
+                    },
+                    onCommitRatio: { ratio in
+                        let finalGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
+                        isDragging = false
+                        onSetVolume(finalGain)
+                        dragVolume = nil
+                    },
+                    onClickInactive: {
+                        onSelect()
+                    }
+                )
+
+                // Layer 3: Interactive EQ button hit zone only (visuals rendered in Layer 1 for split contrast)
+                if isEQMode {
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button(action: onToggleEQ) {
+                            Color.clear
+                                .frame(width: 28, height: 28)
+                                .contentShape(Circle())
                         }
-                } else {
-                    deviceRowForeground(isDarkInk: false)
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 10)
+                        .help("Open Equalizer")
+                        .accessibilityLabel("Open Equalizer")
+                    }
                 }
             }
             .clipShape(Capsule(style: .continuous))
             .contentShape(Capsule(style: .continuous))
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        if abs(value.translation.width) > 3 || isDragging {
-                            isDragging = true
-                            let rawRatio = min(max(value.location.x / totalWidth, 0), 1)
-                            let ratio = rawRatio < 0.015 ? 0 : rawRatio
-                            let nextGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
-                            dragVolume = nextGain
-                            onPreviewVolume(nextGain)
-                        }
-                    }
-                    .onEnded { value in
-                        if isDragging {
-                            let finalGain = dragVolume ?? device.volume
-                            isDragging = false
-                            onSetVolume(finalGain)
-                            dragVolume = nil
-                        } else if abs(value.translation.width) <= 3 {
-                            onSelect()
-                        }
-                    }
-            )
         }
         .frame(height: 36)
+        .textSelection(.disabled)
         .dropletContextMenu(device.name) {
             contextMenuItems
         }
@@ -1116,17 +1147,13 @@ private struct DeviceVolumeSliderPill: View {
     @ViewBuilder
     private func trailingAccessory(isDarkInk: Bool) -> some View {
         if isEQMode {
-            Button(action: onToggleEQ) {
-                Image(systemName: "slider.vertical.3")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isDarkInk ? Color.black.opacity(0.85) : Color.white.opacity(0.90))
-                    .frame(width: 24, height: 24)
-                    .background(
-                        Circle().fill(isDarkInk ? Color.black.opacity(0.12) : Color.white.opacity(0.16))
-                    )
-            }
-            .buttonStyle(.plain)
-            .help("Open Equalizer")
+            Image(systemName: "slider.vertical.3")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(isDarkInk ? Color.black.opacity(0.85) : Color.white.opacity(0.90))
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle().fill(isDarkInk ? Color.black.opacity(0.12) : Color.white.opacity(0.16))
+                )
         } else if isActive {
             HStack(spacing: 6) {
                 ZStack(alignment: .trailing) {
@@ -1253,6 +1280,7 @@ private struct AppInputRoutePill: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(1)
+                .allowsHitTesting(false)
 
             Spacer(minLength: 6)
 
@@ -1304,6 +1332,7 @@ private struct AppInputRoutePill: View {
         )
         .clipShape(Capsule(style: .continuous))
         .contentShape(Capsule(style: .continuous))
+        .textSelection(.disabled)
         .dropletContextMenu(app.name) {
             inputMenuItems
         }
@@ -1352,6 +1381,7 @@ private struct AppVolumeSliderPill: View {
     let onResetEQ: () -> Void
     var onOpenExpanded: (() -> Void)? = nil
 
+    @Environment(\.dropletWidgetLayout) private var widgetLayout
     @State private var isDragging = false
     @State private var dragGain: Double? = nil
 
@@ -1417,93 +1447,129 @@ private struct AppVolumeSliderPill: View {
                 ? min(max((sliderFraction - DropletBoostScaler.midpointPosition) * 2.0, 0), 1)
                 : 0
 
+            let excludedButtonRect: CGRect = isEQMode
+                ? CGRect(x: max(0, totalWidth - 36), y: 4, width: 28, height: 28)
+                : CGRect(x: max(0, totalWidth - 75), y: 6, width: 24, height: 24)
+
             ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(trackBackgroundColor)
-                    .animation(DroppyAnimation.state, value: transitionKey)
+                // Layer 1: Pure display visuals (non-interactive so text & scaled bars never steal clicks or cursors)
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(trackBackgroundColor)
+                        .animation(DroppyAnimation.state, value: transitionKey)
 
-                // GPU-accelerated scaleEffect fill smoothly glides on click, drag, boost, mute & external updates
-                Rectangle()
-                    .fill(
-                        isSelectedForEQ
-                            ? AudioMixerPalette.eqBlue
-                            : Color.white.opacity(isBoostedOver100 ? 0.30 : 0.24)
-                    )
-                    .scaleEffect(x: max(standardFillFraction, 0.0001), y: 1, anchor: .leading)
-                    .opacity(standardFillFraction > 0.0005 ? 1 : 0)
-                    .animation(DroppyAnimation.state, value: standardFillFraction)
-                    .animation(DroppyAnimation.state, value: transitionKey)
+                    // GPU-accelerated scaleEffect fill smoothly glides on click, drag, boost, mute & external updates
+                    Rectangle()
+                        .fill(
+                            isSelectedForEQ
+                                ? AudioMixerPalette.eqBlue
+                                : Color.white.opacity(isBoostedOver100 ? 0.30 : 0.24)
+                        )
+                        .scaleEffect(x: max(standardFillFraction, 0.0001), y: 1, anchor: .leading)
+                        .opacity(standardFillFraction > 0.0005 ? 1 : 0)
+                        .animation(DroppyAnimation.state, value: standardFillFraction)
+                        .animation(DroppyAnimation.state, value: transitionKey)
 
-                Rectangle()
-                    .fill(AudioMixerPalette.boostAmberFill)
-                    .frame(width: totalWidth * 0.5)
-                    .scaleEffect(x: max(boostedHalfFraction, 0.0001), y: 1, anchor: .leading)
-                    .offset(x: midX)
-                    .opacity(!isSelectedForEQ && isBoostedOver100 ? 1 : 0)
-                    .animation(DroppyAnimation.state, value: boostedHalfFraction)
-                    .animation(DroppyAnimation.state, value: transitionKey)
+                    Rectangle()
+                        .fill(AudioMixerPalette.boostAmberFill)
+                        .frame(width: totalWidth * 0.5)
+                        .scaleEffect(x: max(boostedHalfFraction, 0.0001), y: 1, anchor: .leading)
+                        .offset(x: midX)
+                        .opacity(!isSelectedForEQ && isBoostedOver100 ? 1 : 0)
+                        .animation(DroppyAnimation.state, value: boostedHalfFraction)
+                        .animation(DroppyAnimation.state, value: transitionKey)
 
-                // Crisp vertical white 100% reference line fades smoothly in/out on Boost & Mute transitions
-                Rectangle()
-                    .fill(Color.white)
-                    .frame(width: 1.5, height: geo.size.height)
-                    .offset(x: midX - 0.75)
-                    .opacity(isBoostMode && !isEQMode ? (isEffectivelyMuted ? 0.30 : 0.92) : 0)
-                    .animation(DroppyAnimation.state, value: transitionKey)
-                    .allowsHitTesting(false)
+                    // Crisp vertical white 100% reference line fades smoothly in/out on Boost & Mute transitions
+                    Rectangle()
+                        .fill(Color.white)
+                        .frame(width: 1.5, height: geo.size.height)
+                        .offset(x: midX - 0.75)
+                        .opacity(isBoostMode && !isEQMode ? (isEffectivelyMuted ? 0.30 : 0.92) : 0)
+                        .animation(DroppyAnimation.state, value: transitionKey)
 
-                HStack(spacing: 8) {
-                    Image(nsImage: app.icon)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 22, height: 22)
-                        .clipShape(Circle())
-                        .opacity(isEffectivelyMuted ? 0.55 : 1.0)
+                    HStack(spacing: 8) {
+                        Image(nsImage: app.icon)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 22, height: 22)
+                            .clipShape(Circle())
+                            .opacity(isEffectivelyMuted ? 0.55 : 1.0)
 
-                    Text(app.name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white.opacity(isEffectivelyMuted ? 0.55 : 0.96))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                        Text(app.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white.opacity(isEffectivelyMuted ? 0.55 : 0.96))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
 
-                    Spacer(minLength: 6)
+                        Spacer(minLength: 6)
 
-                    trailingControls
+                        if isEQMode {
+                            // Reserve space for the interactive EQ button rendered in Layer 3
+                            Color.clear
+                                .frame(width: 24, height: 24)
+                        } else {
+                            HStack(spacing: 6) {
+                                // Reserve space for the interactive output routing button rendered in Layer 3
+                                Color.clear
+                                    .frame(width: 22, height: 22)
+
+                                Text("\(displayedPercentage)%")
+                                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(
+                                        isEffectivelyMuted
+                                            ? AudioMixerPalette.muteRed.opacity(0.85)
+                                            : (isBoostedOver100 ? AudioMixerPalette.boostAmberText : Color.white.opacity(0.78))
+                                    )
+                                    .contentTransition(.numericText(value: Double(displayedPercentage)))
+                                    .animation(DroppyAnimation.hoverQuick, value: displayedPercentage)
+                                    .frame(width: 36, alignment: .trailing)
+                            }
+                        }
+                    }
+                    .padding(.leading, 8)
+                    .padding(.trailing, 10)
                 }
-                .padding(.leading, 8)
-                .padding(.trailing, 10)
-            }
-            .clipShape(Capsule(style: .continuous))
-            .contentShape(Capsule(style: .continuous))
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
+                .allowsHitTesting(false)
+
+                // Layer 2: Full-capsule AppKit click/drag & cursor surface (zero I-beam leakage, first-click active)
+                PillSliderInteractionView(
+                    isInteractive: widgetLayout?.isInteractive ?? true,
+                    clickSelectsWhenInactive: false,
+                    excludedButtonFrame: excludedButtonRect,
+                    onPreviewRatio: { ratio in
                         isDragging = true
-                        let rawRatio = min(max(value.location.x / totalWidth, 0), 1)
-                        let ratio = rawRatio < 0.015 ? 0 : rawRatio
                         let nextGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
                         dragGain = nextGain
                         onPreviewVolume(nextGain)
-                    }
-                    .onEnded { value in
-                        let rawRatio = min(max(value.location.x / totalWidth, 0), 1)
-                        let ratio = rawRatio < 0.015 ? 0 : rawRatio
-                        let finalGain = dragGain ?? DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
+                    },
+                    onCommitRatio: { ratio in
+                        let finalGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
                         isDragging = false
                         onSetVolume(finalGain)
                         dragGain = nil
-                    }
-            )
+                    },
+                    onClickInactive: {}
+                )
+
+                // Layer 3: Compact interactive trailing button only (routing icon or EQ toggle)
+                HStack {
+                    Spacer(minLength: 0)
+                    trailingInteractiveButton
+                }
+            }
+            .clipShape(Capsule(style: .continuous))
+            .contentShape(Capsule(style: .continuous))
         }
         .frame(height: 36)
+        .textSelection(.disabled)
         .dropletContextMenu(app.name) {
             appContextMenuItems
         }
     }
 
     @ViewBuilder
-    private var trailingControls: some View {
+    private var trailingInteractiveButton: some View {
         if isEQMode {
             Button(action: onToggleEQ) {
                 Image(systemName: "slider.vertical.3")
@@ -1513,40 +1579,30 @@ private struct AppVolumeSliderPill: View {
                     .background(
                         Circle().fill(isSelectedForEQ ? AudioMixerPalette.eqBlue : Color.white.opacity(0.16))
                     )
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .padding(.trailing, 10)
             .help("Toggle \(app.name) Equalizer")
         } else {
-            HStack(spacing: 6) {
-                DroppyKitLiquidMenuButton(
-                    title: "Route \(app.name)",
-                    attachment: .automatic,
-                    items: { routingMenuItems }
-                ) {
-                    Image(systemName: isEffectivelyMuted ? "speaker.slash.fill" : indicator.symbolName)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(
-                            isEffectivelyMuted
-                                ? AudioMixerPalette.muteRed.opacity(0.85)
-                                : (isBoostedOver100 ? AudioMixerPalette.boostAmberText.opacity(0.9) : Color.white.opacity(0.75))
-                        )
-                        .contentTransition(.symbolEffect(.replace))
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
-                }
-                .help("\(indicator.accessibilityLabel) — Click to change output")
-
-                Text("\(displayedPercentage)%")
-                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+            DroppyKitLiquidMenuButton(
+                title: "Route \(app.name)",
+                attachment: .automatic,
+                items: { routingMenuItems }
+            ) {
+                Image(systemName: isEffectivelyMuted ? "speaker.slash.fill" : indicator.symbolName)
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(
                         isEffectivelyMuted
                             ? AudioMixerPalette.muteRed.opacity(0.85)
-                            : (isBoostedOver100 ? AudioMixerPalette.boostAmberText : Color.white.opacity(0.78))
+                            : (isBoostedOver100 ? AudioMixerPalette.boostAmberText.opacity(0.9) : Color.white.opacity(0.75))
                     )
-                    .contentTransition(.numericText(value: Double(displayedPercentage)))
-                    .animation(DroppyAnimation.hoverQuick, value: displayedPercentage)
-                    .frame(minWidth: 34, alignment: .trailing)
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
+            .padding(.trailing, 52) // 10pt edge + 36pt percentage label + 6pt gap
+            .help("\(indicator.accessibilityLabel) — Click to change output")
         }
     }
 
@@ -1796,6 +1852,11 @@ private struct InlineThreeBandEqualizerView: View {
                             .animation(DroppyAnimation.state, value: handleY)
                             .onHover { hovering in
                                 hoveredBand = hovering ? band : (hoveredBand == band ? nil : hoveredBand)
+                                if hovering {
+                                    NSCursor.pointingHand.set()
+                                } else if activeBand == nil {
+                                    NSCursor.arrow.set()
+                                }
                             }
                             .gesture(
                                 DragGesture(minimumDistance: 0)
@@ -1839,6 +1900,7 @@ private struct InlineThreeBandEqualizerView: View {
                 }
                 .frame(height: 18)
                 .padding(.bottom, 10)
+                .allowsHitTesting(false)
             }
 
             // Overlaid top controls: drag-only dB badge (top-left) + circular icon Reset button (top-right, matching PDF 1:1)
@@ -1853,6 +1915,7 @@ private struct InlineThreeBandEqualizerView: View {
                             Capsule(style: .continuous)
                                 .fill(Color.white.opacity(0.10))
                         )
+                        .allowsHitTesting(false)
                         .transition(.opacity)
                 }
 
@@ -1892,6 +1955,7 @@ private struct InlineThreeBandEqualizerView: View {
                 .fill(AudioMixerPalette.eqCardCharcoal)
         )
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .textSelection(.disabled)
         .onAppear {
             if !isPreview {
                 engine.ensureSpectrumTap(for: appID)
@@ -2189,6 +2253,297 @@ private final class PassiveCircularGlassView: NSGlassEffectView {
         if radius > 0 {
             cornerRadius = radius
         }
+    }
+}
+
+// MARK: - Native AppKit Slider Interaction & Non-IBeam Cursor Surface
+
+/// Native AppKit hit/drag/cursor surface for volume slider pills:
+/// - Accepts first mouse click even in non-activating floating panels (`acceptsFirstMouse = true`).
+/// - Uses `.activeAlways` cursor tracking so an underlying editor's I-beam cursor never leaks onto a pill.
+/// - Excludes compact trailing button bounds (`excludedButtonFrame`) and right-click/Control-click so
+///   routing menus, EQ toggles, and `.dropletContextMenu` always work seamlessly.
+/// - Forwards trackpad/mouse `scrollWheel(with:)` untouched to any enclosing `ScrollView`.
+private struct PillSliderInteractionView: NSViewRepresentable {
+    let isInteractive: Bool
+    let clickSelectsWhenInactive: Bool
+    let excludedButtonFrame: CGRect?
+    let onPreviewRatio: @MainActor (Double) -> Void
+    let onCommitRatio: @MainActor (Double) -> Void
+    let onClickInactive: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> PillSliderInteractionNSView {
+        let view = PillSliderInteractionNSView(frame: .zero)
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ nsView: PillSliderInteractionNSView, context: Context) {
+        let cursorRegionChanged = nsView.isInteractive != isInteractive
+            || nsView.excludedButtonFrame != excludedButtonFrame
+        nsView.isInteractive = isInteractive
+        nsView.clickSelectsWhenInactive = clickSelectsWhenInactive
+        nsView.excludedButtonFrame = excludedButtonFrame
+        nsView.onPreviewRatio = onPreviewRatio
+        nsView.onCommitRatio = onCommitRatio
+        nsView.onClickInactive = onClickInactive
+        if cursorRegionChanged {
+            nsView.window?.invalidateCursorRects(for: nsView)
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PillSliderInteractionNSView, context: Context) -> CGSize? {
+        CGSize(
+            width: proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 0,
+            height: proposal.height.flatMap { $0.isFinite ? $0 : nil } ?? 0
+        )
+    }
+}
+
+private final class PillSliderInteractionNSView: NSView {
+    var isInteractive: Bool = true
+    var clickSelectsWhenInactive: Bool = false
+    var excludedButtonFrame: CGRect?
+    var onPreviewRatio: (@MainActor (Double) -> Void)?
+    var onCommitRatio: (@MainActor (Double) -> Void)?
+    var onClickInactive: (@MainActor () -> Void)?
+
+    private var trackingArea: NSTrackingArea?
+    private var isTrackingDrag = false
+    private var didStartScrubbing = false
+    private var dragStartX: CGFloat = 0
+    private var lastRatio: Double?
+
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        isInteractive
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard isInteractive, !isHidden else { return nil }
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+
+        if let event = NSApp.currentEvent {
+            switch event.type {
+            case .rightMouseDown, .rightMouseUp:
+                return nil
+            case .leftMouseDown where event.modifierFlags.contains(.control),
+                 .leftMouseUp where event.modifierFlags.contains(.control):
+                return nil
+            default:
+                break
+            }
+        }
+
+        if let excluded = excludedButtonFrame, excluded.contains(local) {
+            return nil
+        }
+
+        return self
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard isInteractive, bounds.width > 0, bounds.height > 0 else { return }
+        if let excluded = excludedButtonFrame, !excluded.isEmpty {
+            let clampedExcluded = excluded.intersection(bounds)
+            if clampedExcluded.minX > 0 {
+                addCursorRect(
+                    CGRect(x: 0, y: 0, width: clampedExcluded.minX, height: bounds.height),
+                    cursor: .pointingHand
+                )
+            }
+            if clampedExcluded.maxX < bounds.width {
+                addCursorRect(
+                    CGRect(x: clampedExcluded.maxX, y: 0, width: bounds.width - clampedExcluded.maxX, height: bounds.height),
+                    cursor: .pointingHand
+                )
+            }
+            if !clampedExcluded.isEmpty {
+                addCursorRect(clampedExcluded, cursor: .arrow)
+            }
+        } else {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    private func updateCursor(for event: NSEvent) {
+        guard isInteractive else { return }
+        if isTrackingDrag {
+            NSCursor.pointingHand.set()
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        if let excluded = excludedButtonFrame, excluded.contains(local) {
+            NSCursor.arrow.set()
+        } else {
+            NSCursor.pointingHand.set()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        updateCursor(for: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateCursor(for: event)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        updateCursor(for: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if !isTrackingDrag {
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func sliderRatio(for x: CGFloat) -> Double {
+        let width = max(bounds.width, 1)
+        let raw = min(max(Double(x / width), 0), 1)
+        if raw < 0.015 { return 0 }
+        if raw > 0.985 { return 1 }
+        return raw
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isInteractive else { return }
+        if event.modifierFlags.contains(.control) {
+            super.mouseDown(with: event)
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        isTrackingDrag = true
+        dragStartX = local.x
+        NSCursor.pointingHand.set()
+
+        if !clickSelectsWhenInactive {
+            didStartScrubbing = true
+            let r = sliderRatio(for: local.x)
+            lastRatio = r
+            onPreviewRatio?(r)
+        } else {
+            didStartScrubbing = false
+            lastRatio = nil
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isTrackingDrag else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        if !didStartScrubbing {
+            guard abs(local.x - dragStartX) > 3 else { return }
+            didStartScrubbing = true
+        }
+        NSCursor.pointingHand.set()
+        let r = sliderRatio(for: local.x)
+        lastRatio = r
+        onPreviewRatio?(r)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isTrackingDrag else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        let wasScrubbing = didStartScrubbing
+        let fallbackRatio = lastRatio
+        isTrackingDrag = false
+        didStartScrubbing = false
+        lastRatio = nil
+
+        if wasScrubbing {
+            onCommitRatio?(sliderRatio(for: local.x))
+        } else if clickSelectsWhenInactive {
+            onClickInactive?()
+        } else if let fallbackRatio {
+            onCommitRatio?(fallbackRatio)
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil && isTrackingDrag {
+            let pendingRatio = lastRatio
+            isTrackingDrag = false
+            didStartScrubbing = false
+            lastRatio = nil
+            if let pendingRatio {
+                onCommitRatio?(pendingRatio)
+            }
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+}
+
+/// Passive background cursor shield on the mixer container so an underlying editor's I-beam
+/// cursor immediately clears to `.arrow` when entering non-slider areas of the notch panel,
+/// without ever overriding `.pointingHand` on slider pills or blocking any clicks.
+private struct NonIBeamCursorShield: NSViewRepresentable {
+    func makeNSView(context: Context) -> NonIBeamCursorShieldNSView {
+        NonIBeamCursorShieldNSView(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: NonIBeamCursorShieldNSView, context: Context) {}
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NonIBeamCursorShieldNSView, context: Context) -> CGSize? {
+        CGSize(
+            width: proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 0,
+            height: proposal.height.flatMap { $0.isFinite ? $0 : nil } ?? 0
+        )
+    }
+}
+
+private final class NonIBeamCursorShieldNSView: NSView {
+    private var trackingArea: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    private func clearIBeamIfNeeded() {
+        let current = NSCursor.current
+        if current == NSCursor.iBeam || current == NSCursor.iBeamCursorForVerticalLayout {
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        clearIBeamIfNeeded()
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        clearIBeamIfNeeded()
     }
 }
 

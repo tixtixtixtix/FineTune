@@ -522,7 +522,8 @@ public final class DropletAudioEngine: ObservableObject {
             let nextMuted = hardwareScalar <= 0.001
             let wasMuted = inputDevices[idx].isMuted
             let isEdgeSnap = hardwareScalar == 0 || hardwareScalar == 1.0
-            if !isEdgeSnap && abs(inputDevices[idx].volume - hardwareScalar) < 0.002 && wasMuted == nextMuted {
+            let needsMicUnmute = hardwareScalar > 0.001 && isMicMuted && uid == activeInputUID
+            if !isEdgeSnap && !needsMicUnmute && abs(inputDevices[idx].volume - hardwareScalar) < 0.002 && wasMuted == nextMuted {
                 return
             }
             inputDevices[idx].volume = hardwareScalar
@@ -541,7 +542,8 @@ public final class DropletAudioEngine: ObservableObject {
         let nextMuted = clamped <= 0.001
         let wasMuted = outputDevices[idx].isMuted
         let isEdgeSnap = clamped == 0 || abs(clamped - 1.0) < 0.001 || clamped == 2.0
-        if !isEdgeSnap && abs(outputDevices[idx].volume - clamped) < 0.002 && wasMuted == nextMuted {
+        let needsGlobalUnmute = clamped > 0.001 && isGlobalMuted && (uid == resolvedGlobalMasterUID || uid == activeOutputUID)
+        if !isEdgeSnap && !needsGlobalUnmute && abs(outputDevices[idx].volume - clamped) < 0.002 && wasMuted == nextMuted {
             return
         }
         outputDevices[idx].volume = clamped
