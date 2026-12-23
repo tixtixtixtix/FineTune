@@ -54,7 +54,7 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
             appCounts,
             deviceCounts,
             engine.$selectedControlTab.removeDuplicates(),
-            engine.$selectedEQAppID.removeDuplicates()
+            engine.$selectedEQTarget.removeDuplicates()
         )
         .dropFirst()
         // @Published emits on willSet; receive(on: DispatchQueue.main) guarantees Droppy reads
@@ -67,15 +67,22 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
         }
         .store(in: &layoutInvalidationCancellables)
 
-        // Persistent Live Activity beside the notch ONLY for active Audio Mute & Mic Mute (NEVER Boost).
-        Publishers.CombineLatest4(
+        // Live Activity beside the notch:
+        // - Persistent for active Audio Mute & Mic Mute (NEVER persistent for Boost)
+        // - Also carries 1.6s transient Compact notifications so notifications and Live Activity
+        //   share the exact tight Live Activity width with zero size jump.
+        let persistentMuteFlags = Publishers.CombineLatest4(
             engine.$liveActivityEnabled.removeDuplicates(),
             engine.$showPersistentMuteBesideNotch.removeDuplicates(),
             engine.$isGlobalMuted.removeDuplicates(),
             engine.$isMicMuted.removeDuplicates()
         )
+        Publishers.CombineLatest(
+            persistentMuteFlags,
+            engine.$transientCompactActivity.removeDuplicates()
+        )
         .receive(on: DispatchQueue.main)
-        .sink { [weak self] _, _, _, _ in
+        .sink { [weak self] _, _ in
             self?.syncMuteLiveActivity()
         }
         .store(in: &layoutInvalidationCancellables)
@@ -97,7 +104,7 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
     }
 
     private func syncMuteLiveActivity() {
-        guard engine.hasPersistentMuteLiveActivity else {
+        guard engine.shouldPublishLiveActivity else {
             if liveActivitySubject.value != nil {
                 liveActivitySubject.send(nil)
             }
@@ -107,7 +114,7 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
         let nextState = LiveActivityState(
             priority: .status,
             kind: .custom,
-            accessibilityTitle: "Audio Mute",
+            accessibilityTitle: "Audio Control",
             accessibilityValue: { [weak engine] in engine?.liveActivityAccessibilityValue ?? "" },
             isInteractive: false,
             joinsPersistentActivitySet: true,
@@ -169,8 +176,8 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
     func openExpandedMixer(triggersHaptic: Bool = true) {
         guard let host else { return }
         engine.refreshAudioApps()
-        if let eqPID = engine.selectedEQAppID {
-            engine.ensureSpectrumTap(for: eqPID)
+        if let eqTarget = engine.selectedEQTarget {
+            engine.ensureSpectrumTaps(for: eqTarget)
         }
         let req = ExpandedSurfacePresentationRequest(
             surfaceID: Self.mixerExpandedSurfaceID,
@@ -223,16 +230,25 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
 
     /// Exact natural content height of `AudioControlMixerContent` so the notch chin hugs
     /// the bottom card with zero excess black margin and resizes pill-by-pill as audio apps
-    /// appear, disappear, switch tabs, or toggle the inline 3-band EQ.
+    /// appear, disappear, switch tabs, or toggle the inline 3-band EQ (Master or per-app).
     private func exactMixerHeight(forWidth cardWidth: CGFloat) -> CGFloat {
+        let eqCardWidth = max(cardWidth - 14, 240)
+        // InlineThreeBandEqualizerView: 10pt top + graph (width / 2.02) + 18pt labels + 10pt bottom + 7pt VStack gap
+        let singleEQHeight: CGFloat = floor(eqCardWidth / 2.02) + 45
+
+        let hasMasterEQ = engine.selectedControlTab == .output
+            && engine.selectedEQTarget == .master
+            && !engine.outputDevices.isEmpty
+
         let activeDevices = engine.selectedControlTab == .output ? engine.outputDevices : engine.inputDevices
-        let devicesHeight: CGFloat
+        let baseDevicesHeight: CGFloat
         if activeDevices.count > 4 {
-            devicesHeight = 96
+            baseDevicesHeight = 96
         } else {
             let deviceCount = max(activeDevices.count, 1)
-            devicesHeight = CGFloat(deviceCount) * 36 + CGFloat(max(deviceCount - 1, 0)) * 6
+            baseDevicesHeight = CGFloat(deviceCount) * 36 + CGFloat(max(deviceCount - 1, 0)) * 6
         }
+        let devicesHeight = baseDevicesHeight + (hasMasterEQ ? singleEQHeight : 0)
 
         if engine.selectedControlTab == .input {
             let inputAppCount = engine.inputApps.count
@@ -249,21 +265,19 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
             return 34 + 8 + devicesHeight + 8 + 22 + 14 + inputAppsInnerHeight
         }
 
-        let hasEQ: Bool = {
-            guard let eqID = engine.selectedEQAppID else { return false }
+        let hasAppEQ: Bool = {
+            guard case .app(let eqID) = engine.selectedEQTarget else { return false }
             return engine.apps.contains(where: { $0.id == eqID })
         }()
-        let eqCardWidth = max(cardWidth - 14, 240)
-        // InlineThreeBandEqualizerView: 10pt top + graph (width / 2.02) + 18pt labels + 10pt bottom + 7pt VStack gap
-        let eqBlockHeight: CGFloat = hasEQ ? (floor(eqCardWidth / 2.02) + 45) : 0
+        let eqBlockHeight: CGFloat = hasAppEQ ? singleEQHeight : 0
 
         let appCount = engine.apps.count
-        let scrollThreshold = hasEQ ? 3 : 5
+        let scrollThreshold = (hasAppEQ || hasMasterEQ) ? 3 : 5
         let appsInnerHeight: CGFloat
         if appCount == 0 {
             appsInnerHeight = 36
         } else if appCount > scrollThreshold {
-            appsInnerHeight = hasEQ ? 320 : 210
+            appsInnerHeight = hasAppEQ ? 320 : (hasMasterEQ ? 140 : 210)
         } else {
             appsInnerHeight = CGFloat(appCount) * 36
                 + CGFloat(max(appCount - 1, 0)) * 7
@@ -387,6 +401,7 @@ extension AdvancedAudioControlDroplet: LiveActivityProviding {
 
     public func liveActivitySeatDidChange(_ seat: DropletLiveActivitySeat) {
         currentLiveActivitySeat = seat
+        engine.currentLiveActivitySeat = seat
     }
 
     public func makeCompactLeading(context: CompactLiveActivityContext) -> AnyView {
@@ -502,7 +517,19 @@ extension AdvancedAudioControlDroplet: MCPToolProviding {
         case "get_audio_state":
             let payload: [String: Any] = [
                 "boostMode": engine.isBoostMode,
+                "eqTarget": {
+                    switch engine.selectedEQTarget {
+                    case .master: return "master"
+                    case .app(let pid): return "app:\(pid)"
+                    case nil: return NSNull()
+                    }
+                }() as Any,
                 "eqAppPID": engine.selectedEQAppID.map(Int.init) as Any,
+                "masterEQ": [
+                    "lowDB": engine.masterEQ.lowDB,
+                    "midDB": engine.masterEQ.midDB,
+                    "highDB": engine.masterEQ.highDB
+                ],
                 "globalMuted": engine.isGlobalMuted,
                 "micMuted": engine.isMicMuted,
                 "liveActivityEnabled": engine.liveActivityEnabled,

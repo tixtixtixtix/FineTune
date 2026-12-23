@@ -246,6 +246,25 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         return min(max(db, minDB), maxDB)
     }
 
+    /// Combines Master EQ with an individual app's EQ, clamped safely to [-12, +12] dB per band.
+    public func combined(with other: DropletThreeBandEQ) -> DropletThreeBandEQ {
+        let aEnabled = isEnabled && !isFlat
+        let bEnabled = other.isEnabled && !other.isFlat
+        if !aEnabled && !bEnabled { return .flat }
+        let aLow = aEnabled ? lowDB : 0
+        let aMid = aEnabled ? midDB : 0
+        let aHigh = aEnabled ? highDB : 0
+        let bLow = bEnabled ? other.lowDB : 0
+        let bMid = bEnabled ? other.midDB : 0
+        let bHigh = bEnabled ? other.highDB : 0
+        return DropletThreeBandEQ(
+            lowDB: Self.clamp(aLow + bLow),
+            midDB: Self.clamp(aMid + bMid),
+            highDB: Self.clamp(aHigh + bHigh),
+            isEnabled: true
+        )
+    }
+
     /// Projects LOW / MID / HIGH gains smoothly onto 10 ISO peaking biquad bands.
     public var tenBandGainsDB: [Float] {
         let lowWeights:  [Double] = [1.00, 1.00, 0.90, 0.55, 0.15, 0.00, 0.00, 0.00, 0.00, 0.00]
@@ -373,48 +392,47 @@ public enum DropletPreferredDeviceResolver: Sendable {
     }
 }
 
-// MARK: - Temporary EQ Live Waveform Sensitivity Tuner Config
+// MARK: - Live EQ Waveform Sensitivity Config
 
 public struct DropletWaveformSensitivityConfig: Equatable, Codable, Sendable {
     public static let globalRange: ClosedRange<Double> = 0.25...4.0
     public static let bandRange: ClosedRange<Double> = 0.20...3.5
     public static let noiseRange: ClosedRange<Double> = 0.0...1.0
 
-    /// When true, applies `globalSensitivity` uniformly across all 52 spectrum bars.
-    /// When false, shapes each frequency zone via the 5-band sensitivity equalizer * `globalSensitivity`.
+    /// Always true (uniform global sensitivity); preserved in JSON for copy/paste compatibility.
     public var useGlobalOnly: Bool
     public var globalSensitivity: Double
-    public var lowSensitivity: Double      // ~45–160 Hz
-    public var lowMidSensitivity: Double   // ~160–500 Hz
-    public var midSensitivity: Double      // ~500–1.6 kHz
-    public var highMidSensitivity: Double  // ~1.6–5 kHz
-    public var highSensitivity: Double     // ~5–16 kHz
+    public var lowSensitivity: Double
+    public var lowMidSensitivity: Double
+    public var midSensitivity: Double
+    public var highMidSensitivity: Double
+    public var highSensitivity: Double
     /// Organic per-bar random height/size variation in the Low & Low-Mid section (`0.0...1.0`)
     /// to break up coarse low-frequency FFT bin banding without moving bar positions or lifting silence.
     public var lowMidNoise: Double
 
     public static let `default` = DropletWaveformSensitivityConfig(
         useGlobalOnly: true,
-        globalSensitivity: 1.0,
-        lowSensitivity: 1.0,
-        lowMidSensitivity: 1.0,
-        midSensitivity: 1.0,
-        highMidSensitivity: 1.0,
-        highSensitivity: 1.0,
-        lowMidNoise: 0.0
+        globalSensitivity: 0.70,
+        lowSensitivity: 1.00,
+        lowMidSensitivity: 1.00,
+        midSensitivity: 1.00,
+        highMidSensitivity: 1.00,
+        highSensitivity: 1.00,
+        lowMidNoise: 0.55
     )
 
     public init(
         useGlobalOnly: Bool = true,
-        globalSensitivity: Double = 1.0,
-        lowSensitivity: Double = 1.0,
-        lowMidSensitivity: Double = 1.0,
-        midSensitivity: Double = 1.0,
-        highMidSensitivity: Double = 1.0,
-        highSensitivity: Double = 1.0,
-        lowMidNoise: Double = 0.0
+        globalSensitivity: Double = 0.70,
+        lowSensitivity: Double = 1.00,
+        lowMidSensitivity: Double = 1.00,
+        midSensitivity: Double = 1.00,
+        highMidSensitivity: Double = 1.00,
+        highSensitivity: Double = 1.00,
+        lowMidNoise: Double = 0.55
     ) {
-        self.useGlobalOnly = useGlobalOnly
+        self.useGlobalOnly = true
         self.globalSensitivity = Self.clamp(globalSensitivity, to: Self.globalRange)
         self.lowSensitivity = Self.clamp(lowSensitivity, to: Self.bandRange)
         self.lowMidSensitivity = Self.clamp(lowMidSensitivity, to: Self.bandRange)
@@ -427,71 +445,107 @@ public struct DropletWaveformSensitivityConfig: Equatable, Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            useGlobalOnly: try c.decodeIfPresent(Bool.self, forKey: .useGlobalOnly) ?? true,
-            globalSensitivity: try c.decodeIfPresent(Double.self, forKey: .globalSensitivity) ?? 1.0,
-            lowSensitivity: try c.decodeIfPresent(Double.self, forKey: .lowSensitivity) ?? 1.0,
-            lowMidSensitivity: try c.decodeIfPresent(Double.self, forKey: .lowMidSensitivity) ?? 1.0,
-            midSensitivity: try c.decodeIfPresent(Double.self, forKey: .midSensitivity) ?? 1.0,
-            highMidSensitivity: try c.decodeIfPresent(Double.self, forKey: .highMidSensitivity) ?? 1.0,
-            highSensitivity: try c.decodeIfPresent(Double.self, forKey: .highSensitivity) ?? 1.0,
-            lowMidNoise: try c.decodeIfPresent(Double.self, forKey: .lowMidNoise) ?? 0.0
+            useGlobalOnly: true,
+            globalSensitivity: try c.decodeIfPresent(Double.self, forKey: .globalSensitivity) ?? 0.70,
+            lowSensitivity: try c.decodeIfPresent(Double.self, forKey: .lowSensitivity) ?? 1.00,
+            lowMidSensitivity: try c.decodeIfPresent(Double.self, forKey: .lowMidSensitivity) ?? 1.00,
+            midSensitivity: try c.decodeIfPresent(Double.self, forKey: .midSensitivity) ?? 1.00,
+            highMidSensitivity: try c.decodeIfPresent(Double.self, forKey: .highMidSensitivity) ?? 1.00,
+            highSensitivity: try c.decodeIfPresent(Double.self, forKey: .highSensitivity) ?? 1.00,
+            lowMidNoise: try c.decodeIfPresent(Double.self, forKey: .lowMidNoise) ?? 0.55
         )
     }
 
     public static func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {
-        guard value.isFinite else { return 1.0 }
+        guard value.isFinite else { return range.lowerBound }
         return min(max(value, range.lowerBound), range.upperBound)
     }
 
-    /// Computes smooth per-bar multipliers across all 52 logarithmic FFT bars (zero harsh steps between zones).
+    /// Computes uniform per-bar multipliers across all 52 logarithmic FFT bars.
     public func barMultipliers(count: Int = DropletThreeBandEQ.spectrumBarCount) -> [Float] {
         let g = Self.clamp(globalSensitivity, to: Self.globalRange)
-        guard !useGlobalOnly else {
-            return Array(repeating: Float(g), count: count)
-        }
-        let anchors: [(Double, Double)] = [
-            (0.00, Self.clamp(lowSensitivity, to: Self.bandRange)),
-            (0.25, Self.clamp(lowMidSensitivity, to: Self.bandRange)),
-            (0.50, Self.clamp(midSensitivity, to: Self.bandRange)),
-            (0.75, Self.clamp(highMidSensitivity, to: Self.bandRange)),
-            (1.00, Self.clamp(highSensitivity, to: Self.bandRange))
-        ]
-        let denom = Double(max(count - 1, 1))
-        var out = [Float](repeating: Float(g), count: count)
-        for i in 0..<count {
-            let t = Double(i) / denom
-            let scaled = t * Double(anchors.count - 1)
-            let idx = min(Int(floor(scaled)), anchors.count - 2)
-            let frac = scaled - Double(idx)
-            // Cosine smoothstep interpolation for organic frequency-band transitions
-            let smoothFrac = (1.0 - cos(frac * .pi)) * 0.5
-            let bandMult = anchors[idx].1 + (anchors[idx + 1].1 - anchors[idx].1) * smoothFrac
-            out[i] = Float(g * bandMult)
-        }
-        return out
+        return Array(repeating: Float(g), count: count)
     }
 
-    /// Clean clipboard payload for testing & sharing tuned waveform sensitivity values.
+    /// Canonical compact JSON payload for copying and sharing waveform settings.
     public func formattedSummaryForClipboard() -> String {
-        let mode = useGlobalOnly ? "Global Only" : "Custom Per-Band EQ"
         let g = String(format: "%.2f", globalSensitivity)
-        let lo = String(format: "%.2f", lowSensitivity)
-        let lm = String(format: "%.2f", lowMidSensitivity)
-        let m = String(format: "%.2f", midSensitivity)
-        let hm = String(format: "%.2f", highMidSensitivity)
-        let hi = String(format: "%.2f", highSensitivity)
         let noise = String(format: "%.2f", lowMidNoise)
-        return """
-        Waveform Sensitivity Test Settings:
-        - Mode: \(mode)
-        - Global Sensitivity: \(g)x
-        - Low (45–160 Hz): \(lo)x
-        - Low-Mid (160–500 Hz): \(lm)x
-        - Mid (500–1.6 kHz): \(m)x
-        - High-Mid (1.6–5 kHz): \(hm)x
-        - High (5–16 kHz): \(hi)x
-        - Low / Low-Mid Noise (Height): \(noise) (\(Int((lowMidNoise * 100).rounded()))%)
-        JSON: {"useGlobalOnly":\(useGlobalOnly),"global":\(g),"low":\(lo),"lowMid":\(lm),"mid":\(m),"highMid":\(hm),"high":\(hi),"lowMidNoise":\(noise)}
-        """
+        return "{\"useGlobalOnly\":true,\"global\":\(g),\"low\":1.00,\"lowMid\":1.00,\"mid\":1.00,\"highMid\":1.00,\"high\":1.00,\"lowMidNoise\":\(noise)}"
+    }
+
+    /// Parses a waveform settings JSON payload (or legacy summary containing a `JSON: {...}` line).
+    /// Returns `nil` when the clipboard text does not match the expected format.
+    public static func parseFromClipboard(_ raw: String) -> DropletWaveformSensitivityConfig? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let jsonString: String
+        if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") {
+            jsonString = trimmed
+        } else if let start = trimmed.firstIndex(of: "{"),
+                  let end = trimmed.lastIndex(of: "}"),
+                  start < end {
+            jsonString = String(trimmed[start...end])
+        } else {
+            return nil
+        }
+
+        guard let data = jsonString.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data, options: []),
+              let dict = object as? [String: Any],
+              !dict.isEmpty else {
+            return nil
+        }
+
+        let allowedKeys: Set<String> = [
+            "useGlobalOnly", "global", "low", "lowMid", "mid", "highMid", "high", "lowMidNoise"
+        ]
+        // Reject arbitrary unrelated JSON payloads
+        guard Set(dict.keys).isSubset(of: allowedKeys) else {
+            return nil
+        }
+
+        func numericValue(forKey key: String) -> Double? {
+            guard let rawVal = dict[key] else { return nil }
+            guard let num = rawVal as? NSNumber,
+                  CFGetTypeID(num) != CFBooleanGetTypeID() else {
+                return nil
+            }
+            let d = num.doubleValue
+            return d.isFinite ? d : nil
+        }
+
+        // Validate optional non-global keys if present
+        if let rawBool = dict["useGlobalOnly"] {
+            guard let num = rawBool as? NSNumber,
+                  CFGetTypeID(num) == CFBooleanGetTypeID() else {
+                return nil
+            }
+        }
+        for bandKey in ["low", "lowMid", "mid", "highMid", "high"] where dict[bandKey] != nil {
+            guard numericValue(forKey: bandKey) != nil else { return nil }
+        }
+
+        // Require at least `global` or `lowMidNoise` as a valid number
+        let parsedGlobal = dict["global"] != nil ? numericValue(forKey: "global") : nil
+        let parsedNoise = dict["lowMidNoise"] != nil ? numericValue(forKey: "lowMidNoise") : nil
+        if dict["global"] != nil && parsedGlobal == nil { return nil }
+        if dict["lowMidNoise"] != nil && parsedNoise == nil { return nil }
+        guard parsedGlobal != nil || parsedNoise != nil else { return nil }
+
+        let steppedGlobal = ((Self.clamp(parsedGlobal ?? Self.default.globalSensitivity, to: Self.globalRange)) * 20).rounded() / 20
+        let steppedNoise = ((Self.clamp(parsedNoise ?? Self.default.lowMidNoise, to: Self.noiseRange)) * 20).rounded() / 20
+
+        return DropletWaveformSensitivityConfig(
+            useGlobalOnly: true,
+            globalSensitivity: steppedGlobal,
+            lowSensitivity: 1.00,
+            lowMidSensitivity: 1.00,
+            midSensitivity: 1.00,
+            highMidSensitivity: 1.00,
+            highSensitivity: 1.00,
+            lowMidNoise: steppedNoise
+        )
     }
 }

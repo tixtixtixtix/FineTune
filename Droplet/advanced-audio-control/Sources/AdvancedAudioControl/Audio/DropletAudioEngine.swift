@@ -75,12 +75,22 @@ public final class DropletAudioEngine: ObservableObject {
             }
         }
 
-        /// Animation curve for volume bar fill scaling and EQ curve gliding; `nil` disables smoothing completely.
+        /// Animation curve for volume bar fill scaling; `nil` disables smoothing completely.
         public var barAnimation: Animation? {
             switch self {
             case .turtle: return .smooth(duration: 0.48)
             case .human: return DroppyAnimation.state
             case .cheetah: return .smooth(duration: 0.13)
+            case .eagle: return nil
+            }
+        }
+
+        /// Strictly zero-bounce animation curve for EQ curve and handle movement (never overshoots or bounces).
+        public var eqAnimation: Animation? {
+            switch self {
+            case .turtle: return .easeOut(duration: 0.34)
+            case .human: return .easeOut(duration: 0.16)
+            case .cheetah: return .easeOut(duration: 0.08)
             case .eagle: return nil
             }
         }
@@ -96,6 +106,11 @@ public final class DropletAudioEngine: ObservableObject {
         }
     }
 
+    public enum EQTarget: Equatable, Hashable, Sendable {
+        case master
+        case app(pid_t)
+    }
+
     public enum LiveActivityPreviewKind: Sendable {
         case audioMuted
         case audioUnmuted
@@ -105,19 +120,15 @@ public final class DropletAudioEngine: ObservableObject {
         case boostOff
     }
 
-    // Shared live HUD state for smooth in-place morphing across Boost, Mute, and Global Master
-    // Supports both Compact (tight notch strip) and Expanded (below-notch card) styles 1:1.
+    // Shared live HUD state for smooth in-place morphing across Boost, Mute, and Global Master.
+    // Unified Expanded layout: grey state text on top + large bold white device name below + semantic right icon.
     public struct AudioHUDState: Equatable, Sendable {
         public let symbol: String
         public let symbolColor: Color
         public let compactTrailingText: String
         public let compactTrailingColor: Color
-        public let expandedTopText: String
-        public let expandedTopColor: Color
-        public let expandedTopEmphasized: Bool
-        public let expandedBottomText: String
-        public let expandedBottomColor: Color
-        public let expandedBottomEmphasized: Bool
+        public let expandedStateText: String
+        public let expandedDeviceName: String
         public let key: String
     }
 
@@ -129,25 +140,33 @@ public final class DropletAudioEngine: ObservableObject {
         symbolColor: .white,
         compactTrailingText: "Unmuted",
         compactTrailingColor: .white,
-        expandedTopText: "Unmuted",
-        expandedTopColor: Color.white.opacity(0.55),
-        expandedTopEmphasized: false,
-        expandedBottomText: "All Audio",
-        expandedBottomColor: .white,
-        expandedBottomEmphasized: true,
+        expandedStateText: "Unmuted",
+        expandedDeviceName: "Speakers",
         key: "init"
     )
+
+    /// Transient compact notification rendered directly inside the Live Activity surface so compact
+    /// notifications (`Muted`, `Unmuted`, `Boost On`, `Boost Off`, `Global`) share the exact tight
+    /// Live Activity width with zero size jump or handoff flicker.
+    @Published public private(set) var transientCompactActivity: AudioHUDState? = nil
+    public var currentLiveActivitySeat: DropletLiveActivitySeat = .none(.idle)
 
     // Custom Live Activity settings (configured on our dedicated Live Activity Settings page)
     @Published public var liveActivityEnabled: Bool = true {
         didSet {
             guard oldValue != liveActivityEnabled else { return }
+            if !liveActivityEnabled {
+                clearTransientCompactActivity()
+            }
             persistPreferences()
         }
     }
     @Published public var liveActivityStyle: AudioLiveActivityStyle = .compact {
         didSet {
             guard oldValue != liveActivityStyle else { return }
+            if liveActivityStyle != .compact {
+                clearTransientCompactActivity()
+            }
             persistPreferences()
         }
     }
@@ -163,7 +182,16 @@ public final class DropletAudioEngine: ObservableObject {
         liveActivityEnabled && showPersistentMuteBesideNotch && (isGlobalMuted || isMicMuted)
     }
 
+    /// True whenever the Live Activity surface should be published (either a 1.6s compact notification
+    /// or persistent Audio/Mic Mute).
+    public var shouldPublishLiveActivity: Bool {
+        transientCompactActivity != nil || hasPersistentMuteLiveActivity
+    }
+
     public var liveActivityAccessibilityValue: String {
+        if let transient = transientCompactActivity {
+            return "\(transient.expandedDeviceName) \(transient.expandedStateText)"
+        }
         switch (isGlobalMuted, isMicMuted) {
         case (true, true): return "\(activeOutputDisplayName) and \(activeInputDisplayName) Muted"
         case (true, false): return "\(activeOutputDisplayName) Muted"
@@ -197,7 +225,7 @@ public final class DropletAudioEngine: ObservableObject {
         }
     }
 
-    // Temporary EQ live waveform sensitivity test tuner (global switch + global & 5-band sensitivity EQ)
+    // Live EQ waveform sensitivity & low/low-mid noise settings
     @Published public var waveformSensitivity: DropletWaveformSensitivityConfig = .default {
         didSet {
             guard oldValue != waveformSensitivity else { return }
@@ -206,11 +234,14 @@ public final class DropletAudioEngine: ObservableObject {
         }
     }
 
-    // UI Mode State (Notch)
+    // Master 3-Band EQ applied globally across all active audio apps
+    @Published public var masterEQ: DropletThreeBandEQ = .flat
+
+    // UI Mode State (Notch & Command Center)
     @Published public var selectedControlTab: ControlTab = .output {
         didSet {
-            if selectedControlTab != .output, selectedEQAppID != nil {
-                selectedEQAppID = nil
+            if selectedControlTab != .output, selectedEQTarget != nil {
+                selectedEQTarget = nil
             }
         }
     }
@@ -221,14 +252,23 @@ public final class DropletAudioEngine: ObservableObject {
             presentBoostHUD(enabled: isBoostMode)
         }
     }
-    @Published public var selectedEQAppID: pid_t? = nil {
+    @Published public var selectedEQTarget: EQTarget? = nil {
         didSet {
-            if let pid = selectedEQAppID {
-                ensureSpectrumTap(for: pid)
+            if let target = selectedEQTarget {
+                ensureSpectrumTaps(for: target)
             }
         }
     }
-    /// Temporary Settings preview app PID so the Waveform Sensitivity Test page keeps a live FFT tap active while open.
+    public var selectedEQAppID: pid_t? {
+        get {
+            if case .app(let pid) = selectedEQTarget { return pid }
+            return nil
+        }
+        set {
+            selectedEQTarget = newValue.map { .app($0) }
+        }
+    }
+    /// Settings preview app PID so the Live Waveform settings card keeps a live FFT tap active while open.
     @Published public var previewSpectrumAppID: pid_t? = nil {
         didSet {
             if let pid = previewSpectrumAppID {
@@ -360,6 +400,8 @@ public final class DropletAudioEngine: ObservableObject {
     private var tapRetryTask: Task<Void, Never>?
     private var appRefreshCoalesceTask: Task<Void, Never>?
     private var persistDebounceTask: Task<Void, Never>?
+    private var transientCompactActivityTask: Task<Void, Never>?
+    private var compactHUDFallbackTask: Task<Void, Never>?
     private var workspaceActivationObserver: NSObjectProtocol?
     private var activeAutoInputOverrideAppID: String? = nil
     private var preAppOverrideInputUID: String? = nil
@@ -367,6 +409,7 @@ public final class DropletAudioEngine: ObservableObject {
     private var draggingDeviceUID: String? = nil
     private var visibleSurfaceCount: Int = 0
     private var visibleNotchSurfaceCount: Int = 0
+    private var wasNotchSurfaceExpanded: Bool = false
     private var cancellables: Set<AnyCancellable> = []
 
     // Performance caches (avoid repeated IconServices / sysctl / realpath / NSWorkspace work on MainActor)
@@ -398,6 +441,7 @@ public final class DropletAudioEngine: ObservableObject {
         static let appInputRoutes = "audio.appInputRoutes"
         static let appInputNames = "audio.appInputNames"
         static let appEQ = "audio.appEQ"
+        static let masterEQ = "audio.masterEQ"
         static let defaultPreset = "audio.defaultEQPreset"
         static let softLimiter = "audio.softLimiter"
         static let liveActivityEnabled = "liveActivity.enabled"
@@ -432,27 +476,27 @@ public final class DropletAudioEngine: ObservableObject {
         startProcessMonitorTimer()
 
         // Immediately refresh apps whenever the shelf or expanded surface opens,
-        // and auto-close any open inline Equalizer as soon as the notch collapses.
-        host.shelf.didChange
-            .sink { [weak self] _ in
-                guard let self else { return }
-                if self.host?.shelf.isExpanded == true {
-                    self.scheduleRefreshAudioApps(immediate: true)
-                } else if self.host?.notchSurface.expandedState.current == nil {
-                    self.closeEqualizerIfOpen()
-                }
+        // and auto-close any open inline Equalizer ONLY when the notch transitions from open -> collapsed
+        // (never when shelf.didChange fires from layout invalidation while Command Center is open).
+        wasNotchSurfaceExpanded = host.shelf.isExpanded || host.notchSurface.expandedState.current != nil
+
+        let handleNotchExpansionChange: () -> Void = { [weak self] in
+            guard let self, let host = self.host else { return }
+            let isNowOpen = host.shelf.isExpanded || host.notchSurface.expandedState.current != nil
+            if isNowOpen {
+                self.scheduleRefreshAudioApps(immediate: true)
+            } else if self.wasNotchSurfaceExpanded {
+                self.closeEqualizerIfOpen()
             }
+            self.wasNotchSurfaceExpanded = isNowOpen
+        }
+
+        host.shelf.didChange
+            .sink { _ in handleNotchExpansionChange() }
             .store(in: &cancellables)
 
         host.notchSurface.didChange
-            .sink { [weak self] _ in
-                guard let self else { return }
-                if self.host?.notchSurface.expandedState.current != nil {
-                    self.scheduleRefreshAudioApps(immediate: true)
-                } else if self.host?.shelf.isExpanded != true {
-                    self.closeEqualizerIfOpen()
-                }
-            }
+            .sink { _ in handleNotchExpansionChange() }
             .store(in: &cancellables)
 
         suppressHUD = false
@@ -482,8 +526,8 @@ public final class DropletAudioEngine: ObservableObject {
     }
 
     public func closeEqualizerIfOpen() {
-        if selectedEQAppID != nil {
-            selectedEQAppID = nil
+        if selectedEQTarget != nil {
+            selectedEQTarget = nil
         }
     }
 
@@ -510,6 +554,7 @@ public final class DropletAudioEngine: ObservableObject {
         tapRetryTask = nil
         appRefreshCoalesceTask?.cancel()
         appRefreshCoalesceTask = nil
+        clearTransientCompactActivity()
         flushPreferencesNow()
         if let observer = workspaceActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
@@ -667,12 +712,8 @@ public final class DropletAudioEngine: ObservableObject {
                 symbolColor: .white,
                 compactTrailingText: "Global",
                 compactTrailingColor: .white,
-                expandedTopText: "Global Volume",
-                expandedTopColor: Color.white.opacity(0.55),
-                expandedTopEmphasized: false,
-                expandedBottomText: name,
-                expandedBottomColor: .white,
-                expandedBottomEmphasized: true,
+                expandedStateText: "Global Volume",
+                expandedDeviceName: name,
                 key: "global-\(deviceUID)"
             ),
             accessibilityLabel: "Global Volume set to \(name)"
@@ -852,13 +893,25 @@ public final class DropletAudioEngine: ObservableObject {
         }
     }
 
+    /// Ensures live CoreAudio process tap(s) are active for `target` so real-time FFT waveform data flows.
+    public func ensureSpectrumTaps(for target: EQTarget) {
+        switch target {
+        case .master:
+            for app in apps {
+                _ = ensureTapIfNeeded(for: app, forceForSpectrum: true)
+            }
+        case .app(let pid):
+            ensureSpectrumTap(for: pid)
+        }
+    }
+
     /// Ensures a live CoreAudio process tap is active for `pid` so real-time FFT waveform data flows.
     public func ensureSpectrumTap(for pid: pid_t) {
         guard let app = apps.first(where: { $0.id == pid }) else { return }
         _ = ensureTapIfNeeded(for: app, forceForSpectrum: true)
     }
 
-    /// Copies the current temporary waveform sensitivity tuner settings to the system clipboard.
+    /// Copies the current waveform sensitivity settings JSON to the system clipboard.
     public func copyWaveformSensitivityToClipboard() {
         let text = waveformSensitivity.formattedSummaryForClipboard()
         let pb = NSPasteboard.general
@@ -867,7 +920,20 @@ public final class DropletAudioEngine: ObservableObject {
         host?.feedback.play(.success)
     }
 
-    /// Resets global and per-band waveform sensitivity back to flat 1.00x defaults.
+    /// Parses and applies waveform settings from the system clipboard. Returns `false` if unrecognised.
+    @discardableResult
+    public func pasteWaveformSensitivityFromClipboard() -> Bool {
+        guard let text = NSPasteboard.general.string(forType: .string),
+              let parsed = DropletWaveformSensitivityConfig.parseFromClipboard(text) else {
+            host?.feedback.play(.failure)
+            return false
+        }
+        waveformSensitivity = parsed
+        host?.feedback.play(.success)
+        return true
+    }
+
+    /// Resets waveform sensitivity and low/low-mid noise back to defaults (`0.70x` / `55%`).
     public func resetWaveformSensitivity() {
         waveformSensitivity = .default
         host?.feedback.play(.tick)
@@ -886,7 +952,41 @@ public final class DropletAudioEngine: ObservableObject {
         return (true, Double(tap.peakLevel), bars.max() ?? 0)
     }
 
-    /// Lock-free 60fps spectrum read for `InlineThreeBandEqualizerView` — never triggers `objectWillChange`.
+    /// Lock-free 60fps spectrum read for `InlineThreeBandEqualizerView` (Master or per-app).
+    public func liveSpectrumValues(for target: EQTarget, isPreview: Bool) -> [Double] {
+        switch target {
+        case .master:
+            return liveMasterSpectrumValues(isPreview: isPreview)
+        case .app(let pid):
+            return liveSpectrumValues(for: pid, isPreview: isPreview)
+        }
+    }
+
+    /// Lock-free 60fps combined spectrum read across all active non-muted audio apps for Master EQ.
+    public func liveMasterSpectrumValues(isPreview: Bool) -> [Double] {
+        if isPreview {
+            return DropletThreeBandEQ.defaultSpectrum
+        }
+        guard !isGlobalMuted else {
+            return DropletThreeBandEQ.idleSpectrum
+        }
+        var combined = [Double](repeating: 0.0, count: DropletThreeBandEQ.spectrumBarCount)
+        var anyActive = false
+        for app in apps where !app.isMuted {
+            guard let tap = taps[app.id] else { continue }
+            let bars = tap.liveSpectrumSnapshot()
+            let count = min(bars.count, combined.count)
+            for i in 0..<count {
+                if bars[i] > combined[i] {
+                    combined[i] = bars[i]
+                    anyActive = true
+                }
+            }
+        }
+        return anyActive ? combined : DropletThreeBandEQ.idleSpectrum
+    }
+
+    /// Lock-free 60fps spectrum read for a single tapped app — never triggers `objectWillChange`.
     public func liveSpectrumValues(for pid: pid_t, isPreview: Bool) -> [Double] {
         if isPreview {
             return DropletThreeBandEQ.defaultSpectrum
@@ -901,6 +1001,41 @@ public final class DropletAudioEngine: ObservableObject {
             return DropletThreeBandEQ.idleSpectrum
         }
         return tap.liveSpectrumSnapshot()
+    }
+
+    /// Effective 3-band EQ applied to `app` (Master EQ summed with per-app EQ).
+    private func effectiveEQ(for app: DropletAudioApp, masterOverride: DropletThreeBandEQ? = nil) -> DropletThreeBandEQ {
+        (masterOverride ?? masterEQ).combined(with: app.eq)
+    }
+
+    /// Real-time audio-only Master EQ update during active drag across ALL audio apps (zero `@Published` churn).
+    public func previewMasterEQ(_ eq: DropletThreeBandEQ) {
+        for app in apps {
+            let tap = ensureTapIfNeeded(for: app, forceForSpectrum: true)
+            tap?.updateEQ(effectiveEQ(for: app, masterOverride: eq))
+        }
+    }
+
+    /// Commits Master EQ and applies it globally across all active audio apps immediately.
+    public func setMasterEQ(_ eq: DropletThreeBandEQ) {
+        let prev = masterEQ
+        if prev.isEnabled == eq.isEnabled,
+           abs(prev.lowDB - eq.lowDB) < 0.05,
+           abs(prev.midDB - eq.midDB) < 0.05,
+           abs(prev.highDB - eq.highDB) < 0.05 {
+            return
+        }
+        masterEQ = eq
+        let keepSpectrum = (selectedEQTarget == .master)
+        for app in apps {
+            let tap = ensureTapIfNeeded(for: app, forceForSpectrum: keepSpectrum || selectedEQAppID == app.id || previewSpectrumAppID == app.id)
+            tap?.updateEQ(effectiveEQ(for: app))
+        }
+        persistPreferences()
+    }
+
+    public func resetMasterEQ() {
+        setMasterEQ(.flat)
     }
 
     // MARK: - Per-App Audio Actions
@@ -925,7 +1060,7 @@ public final class DropletAudioEngine: ObservableObject {
         var transient = app
         transient.eq = eq
         let tap = ensureTapIfNeeded(for: transient, forceForSpectrum: true)
-        tap?.updateEQ(eq)
+        tap?.updateEQ(effectiveEQ(for: transient))
     }
 
     public func setAppVolume(pid: pid_t, gain: Double) {
@@ -992,7 +1127,7 @@ public final class DropletAudioEngine: ObservableObject {
         savedAppEQ[apps[idx].persistenceID] = eq
 
         let tap = ensureTapIfNeeded(for: apps[idx], forceForSpectrum: true)
-        tap?.updateEQ(eq)
+        tap?.updateEQ(effectiveEQ(for: apps[idx]))
         persistPreferences()
     }
 
@@ -1006,9 +1141,8 @@ public final class DropletAudioEngine: ObservableObject {
         for i in apps.indices {
             apps[i].eq = eq
             savedAppEQ[apps[i].persistenceID] = eq
-            if let tap = taps[apps[i].id] {
-                tap.updateEQ(eq)
-            }
+            let tap = ensureTapIfNeeded(for: apps[i])
+            tap?.updateEQ(effectiveEQ(for: apps[i]))
         }
         persistPreferences()
     }
@@ -1392,7 +1526,8 @@ public final class DropletAudioEngine: ObservableObject {
             || app.isMuted
             || isGlobalMuted
             || app.routedDeviceUID != nil
-            || (app.eq.isEnabled && (abs(app.eq.lowDB) > 0.05 || abs(app.eq.midDB) > 0.05 || abs(app.eq.highDB) > 0.05))
+            || (masterEQ.isEnabled && !masterEQ.isFlat)
+            || (app.eq.isEnabled && !app.eq.isFlat)
             || (deviceBoostMultipliers[targetUID] ?? 1.0) > 1.005
     }
 
@@ -1418,7 +1553,7 @@ public final class DropletAudioEngine: ObservableObject {
         )
         tap.gain = Float(effectiveGain(for: app))
         tap.isMuted = isGlobalMuted || app.isMuted
-        tap.updateEQ(app.eq)
+        tap.updateEQ(effectiveEQ(for: app))
         tap.updateWaveformSensitivity(waveformSensitivity)
 
         do {
@@ -1436,7 +1571,7 @@ public final class DropletAudioEngine: ObservableObject {
 
     private func rerouteTap(for app: DropletAudioApp, to targetUID: String) {
         guard let tap = taps[app.id] else { return }
-        let forceSpectrum = (selectedEQAppID == app.id || previewSpectrumAppID == app.id)
+        let forceSpectrum = (selectedEQTarget == .master || selectedEQAppID == app.id || previewSpectrumAppID == app.id)
         if !needsTapProcessing(for: app, targetUID: targetUID, forceForSpectrum: forceSpectrum) {
             tap.invalidate()
             taps.removeValue(forKey: app.id)
@@ -1446,7 +1581,7 @@ public final class DropletAudioEngine: ObservableObject {
             try tap.switchDevice(to: targetUID)
             tap.gain = Float(effectiveGain(for: app))
             tap.isMuted = isGlobalMuted || app.isMuted
-            tap.updateEQ(app.eq)
+            tap.updateEQ(effectiveEQ(for: app))
             lastTapError = nil
             host?.log.info("Rerouted tap for \(app.name) -> \(targetUID)")
         } catch {
@@ -1874,8 +2009,10 @@ public final class DropletAudioEngine: ObservableObject {
                     rerouteTap(for: app, to: expectedTargetUID)
                 }
             }
-            let forceSpectrum = (selectedEQAppID == pid || previewSpectrumAppID == pid)
-            _ = ensureTapIfNeeded(for: app, forceForSpectrum: forceSpectrum)
+            let forceSpectrum = (selectedEQTarget == .master || selectedEQAppID == pid || previewSpectrumAppID == pid)
+            if let activeTap = ensureTapIfNeeded(for: app, forceForSpectrum: forceSpectrum) {
+                activeTap.updateEQ(effectiveEQ(for: app))
+            }
         }
 
         nextApps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -1994,8 +2131,8 @@ public final class DropletAudioEngine: ObservableObject {
 
         evaluatePerAppInputRouting()
 
-        if let eqPID = selectedEQAppID, !nextApps.contains(where: { $0.id == eqPID }) {
-            selectedEQAppID = nil
+        if case .app(let eqPID) = selectedEQTarget, !nextApps.contains(where: { $0.id == eqPID }) {
+            selectedEQTarget = nil
         }
         if let previewPID = previewSpectrumAppID, !nextApps.contains(where: { $0.id == previewPID }) {
             previewSpectrumAppID = nextApps.first?.id
@@ -2535,13 +2672,28 @@ public final class DropletAudioEngine: ObservableObject {
         savedAppInputRoutes = prefs.value(forKey: PrefKey.appInputRoutes, default: [:])
         savedAppInputNames = prefs.value(forKey: PrefKey.appInputNames, default: [:])
         savedAppEQ = prefs.value(forKey: PrefKey.appEQ, default: [:])
+        masterEQ = prefs.value(forKey: PrefKey.masterEQ, default: .flat)
         defaultEQPreset = prefs.value(forKey: PrefKey.defaultPreset, default: .flat)
         softLimiterEnabled = prefs.value(forKey: PrefKey.softLimiter, default: true)
         liveActivityEnabled = prefs.value(forKey: PrefKey.liveActivityEnabled, default: true)
         liveActivityStyle = prefs.value(forKey: PrefKey.liveActivityStyle, default: .compact)
         showPersistentMuteBesideNotch = prefs.value(forKey: PrefKey.liveActivityPersistentMute, default: true)
         sliderBarAnimationSpeed = prefs.value(forKey: PrefKey.sliderBarAnimationSpeed, default: .human)
-        waveformSensitivity = prefs.value(forKey: PrefKey.waveformSensitivity, default: .default)
+        let loadedSensitivity = prefs.value(
+            forKey: PrefKey.waveformSensitivity,
+            default: DropletWaveformSensitivityConfig.default
+        )
+        // Migrate legacy flat 1.00x / 0% test defaults onto the permanent calibrated defaults (0.70x / 55%)
+        if abs(loadedSensitivity.globalSensitivity - 1.0) < 0.001
+            && abs(loadedSensitivity.lowMidNoise) < 0.001 {
+            waveformSensitivity = .default
+        } else {
+            waveformSensitivity = DropletWaveformSensitivityConfig(
+                useGlobalOnly: true,
+                globalSensitivity: loadedSensitivity.globalSensitivity,
+                lowMidNoise: loadedSensitivity.lowMidNoise
+            )
+        }
     }
 
     private func persistPreferences() {
@@ -2571,6 +2723,7 @@ public final class DropletAudioEngine: ObservableObject {
         prefs.setValue(savedAppInputRoutes, forKey: PrefKey.appInputRoutes)
         prefs.setValue(savedAppInputNames, forKey: PrefKey.appInputNames)
         prefs.setValue(savedAppEQ, forKey: PrefKey.appEQ)
+        prefs.setValue(masterEQ, forKey: PrefKey.masterEQ)
         prefs.setValue(defaultEQPreset, forKey: PrefKey.defaultPreset)
         prefs.setValue(softLimiterEnabled, forKey: PrefKey.softLimiter)
         prefs.setValue(liveActivityEnabled, forKey: PrefKey.liveActivityEnabled)
@@ -2587,17 +2740,13 @@ public final class DropletAudioEngine: ObservableObject {
             symbolColor: muted ? Self.muteCoral : .white,
             compactTrailingText: muted ? "Muted" : "Unmuted",
             compactTrailingColor: muted ? Self.muteCoral : .white,
-            expandedTopText: muted ? "Muted" : "Unmuted",
-            expandedTopColor: muted ? .white : Color.white.opacity(0.55),
-            expandedTopEmphasized: muted,
-            expandedBottomText: muted ? outputName : "All Audio",
-            expandedBottomColor: muted ? Self.muteCoral : .white,
-            expandedBottomEmphasized: !muted,
+            expandedStateText: muted ? "Muted" : "Unmuted",
+            expandedDeviceName: outputName,
             key: muted ? "audio-muted" : "audio-unmuted"
         )
         presentSharedAudioHUD(
             state: state,
-            accessibilityLabel: muted ? "\(outputName) muted" : "All audio unmuted",
+            accessibilityLabel: muted ? "\(outputName) muted" : "\(outputName) unmuted",
             forcePresent: forcePresent
         )
     }
@@ -2609,12 +2758,8 @@ public final class DropletAudioEngine: ObservableObject {
             symbolColor: muted ? Self.muteCoral : .white,
             compactTrailingText: muted ? "Muted" : "Unmuted",
             compactTrailingColor: muted ? Self.muteCoral : .white,
-            expandedTopText: muted ? "Muted" : "Unmuted",
-            expandedTopColor: muted ? .white : Color.white.opacity(0.55),
-            expandedTopEmphasized: muted,
-            expandedBottomText: inputName,
-            expandedBottomColor: muted ? Self.muteCoral : .white,
-            expandedBottomEmphasized: !muted,
+            expandedStateText: muted ? "Muted" : "Unmuted",
+            expandedDeviceName: inputName,
             key: muted ? "mic-muted" : "mic-unmuted"
         )
         presentSharedAudioHUD(
@@ -2625,29 +2770,38 @@ public final class DropletAudioEngine: ObservableObject {
     }
 
     private func presentBoostHUD(enabled: Bool, forcePresent: Bool = false) {
+        let outputName = activeOutputDisplayName
         let state = AudioHUDState(
             symbol: enabled ? "bolt.fill" : "bolt.slash.fill",
             symbolColor: enabled ? Self.boostAmber : .white,
             compactTrailingText: enabled ? "Boost On" : "Boost Off",
             compactTrailingColor: enabled ? Self.boostAmber : Color.white.opacity(0.80),
-            expandedTopText: enabled ? "Boost On" : "Boost Off",
-            expandedTopColor: enabled ? .white : Color.white.opacity(0.55),
-            expandedTopEmphasized: enabled,
-            expandedBottomText: enabled ? "200% Max Volume" : "Standard 100%",
-            expandedBottomColor: enabled ? Self.boostAmber : .white,
-            expandedBottomEmphasized: !enabled,
+            expandedStateText: enabled ? "Boost On" : "Boost Off",
+            expandedDeviceName: outputName,
             key: enabled ? "boost-on" : "boost-off"
         )
         presentSharedAudioHUD(
             state: state,
-            accessibilityLabel: enabled ? "Boost Mode on, 200 percent" : "Boost Mode off, 100 percent",
+            accessibilityLabel: enabled ? "Boost Mode on for \(outputName)" : "Boost Mode off for \(outputName)",
             forcePresent: forcePresent
         )
     }
 
-    /// Uses ONE shared HUD id (`aac.audio-state`) with live observed views so transitions between
-    /// Audio Mute, Mic Mute, Boost On/Off, and Global Master morph smoothly in place in either
-    /// Compact (wraps tightly around notch) or Expanded (sits cleanly below notch) style.
+    private func clearTransientCompactActivity() {
+        transientCompactActivityTask?.cancel()
+        transientCompactActivityTask = nil
+        compactHUDFallbackTask?.cancel()
+        compactHUDFallbackTask = nil
+        if transientCompactActivity != nil {
+            transientCompactActivity = nil
+        }
+    }
+
+    /// Presents global audio feedback in the user's chosen style:
+    /// - Compact: renders directly through the droplet's tight Live Activity surface (`preferredWidth: 68`)
+    ///   so notifications and persistent Live Activity are pixel-identical in size and morph smoothly in place
+    ///   (falling back to a compact HUD strip only if Droppy's Now Playing/Call holds the compact seat).
+    /// - Expanded: presents the unified below-notch card via `DropletHUDRequest`.
     private func presentSharedAudioHUD(
         state nextState: AudioHUDState,
         accessibilityLabel: String,
@@ -2663,19 +2817,47 @@ public final class DropletAudioEngine: ObservableObject {
         let engineRef = self
         switch liveActivityStyle {
         case .compact:
-            let request = DropletHUDRequest(
-                id: "aac.audio-state",
-                duration: 1.6,
-                priority: .high,
-                accessibilityLabel: accessibilityLabel
-            ) {
-                AudioHUDLeadingWing(engine: engineRef)
-            } trailing: {
-                AudioHUDTrailingWing(engine: engineRef)
+            host.hud.dismiss(id: "aac.audio-state")
+            transientCompactActivityTask?.cancel()
+            compactHUDFallbackTask?.cancel()
+
+            withAnimation(DroppyAnimation.state) {
+                transientCompactActivity = nextState
             }
-            host.hud.present(request)
+
+            transientCompactActivityTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_600_000_000)
+                guard !Task.isCancelled, let self else { return }
+                withAnimation(DroppyAnimation.state) {
+                    if self.transientCompactActivity == nextState {
+                        self.transientCompactActivity = nil
+                    }
+                }
+            }
+
+            // If Droppy's own Now Playing / Call / Recording owns the notch so our Live Activity
+            // couldn't take the `.compact` seat, fall back to a transient HUD strip so feedback is never lost.
+            compactHUDFallbackTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard !Task.isCancelled, let self, let host = self.host else { return }
+                guard self.liveActivityStyle == .compact,
+                      self.transientCompactActivity == nextState,
+                      self.currentLiveActivitySeat != .compact else { return }
+                let request = DropletHUDRequest(
+                    id: "aac.audio-state",
+                    duration: 1.4,
+                    priority: .high,
+                    accessibilityLabel: accessibilityLabel
+                ) {
+                    AudioHUDLeadingWing(engine: engineRef)
+                } trailing: {
+                    AudioHUDTrailingWing(engine: engineRef)
+                }
+                host.hud.present(request)
+            }
 
         case .expanded:
+            clearTransientCompactActivity()
             let request = DropletHUDRequest(
                 id: "aac.audio-state",
                 duration: 1.9,

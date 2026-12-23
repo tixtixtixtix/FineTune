@@ -690,6 +690,12 @@ private struct AddInputAppButton: View {
 struct EqualizerBoostSettingsPage: View {
     @ObservedObject var engine: DropletAudioEngine
     @State private var didCopyWaveformSettings = false
+    @State private var pasteFeedback: WaveformPasteFeedback? = nil
+
+    private enum WaveformPasteFeedback: Equatable {
+        case pasted
+        case unrecognised
+    }
 
     var body: some View {
         DropletSettingsPage {
@@ -741,17 +747,31 @@ struct EqualizerBoostSettingsPage: View {
                         }
                         .controlSize(.small)
                     }
+
+                    if !engine.masterEQ.isFlat {
+                        DropletControlRow(
+                            title: "Master Equalizer",
+                            infoTip: "Master EQ applies across all audio apps at once. Right-click your output device in the notch or Command Center to adjust."
+                        ) {
+                            Button("Reset Master EQ") {
+                                withAnimation(DroppyAnimation.state) {
+                                    engine.resetMasterEQ()
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
                 }
             }
 
-            // Temporary live EQ waveform sensitivity tuner for dialing in optimal frequency responsiveness
+            // Live EQ waveform sensitivity and low/low-mid noise settings
             DropletSettingsSection {
-                settingsSectionHeader("Waveform sensitivity (Test)")
+                settingsSectionHeader("Live waveform")
             } content: {
                 DropletSettingsCard {
                     DropletControlRow(
                         title: "Preview app",
-                        infoTip: "Select any active audio app to monitor its live 52-bar EQ waveform right here while tuning sensitivity."
+                        infoTip: "Select any active audio app to monitor its live 52-bar EQ waveform while adjusting sensitivity and noise."
                     ) {
                         if engine.apps.isEmpty {
                             DropletValuePill(text: "No audio playing")
@@ -783,14 +803,8 @@ struct EqualizerBoostSettingsPage: View {
                         selectedApp: selectedPreviewApp
                     )
 
-                    DropletToggleRow(
-                        title: "Global sensitivity only",
-                        subtitle: "Scale the entire live EQ waveform uniformly, or turn off to customize each frequency band below.",
-                        isOn: $engine.waveformSensitivity.useGlobalOnly
-                    )
-
                     DropletSliderRow(
-                        title: "Global sensitivity",
+                        title: "Waveform sensitivity",
                         value: String(format: "%.2fx", engine.waveformSensitivity.globalSensitivity),
                         binding: $engine.waveformSensitivity.globalSensitivity,
                         range: DropletWaveformSensitivityConfig.globalRange,
@@ -805,23 +819,42 @@ struct EqualizerBoostSettingsPage: View {
                         step: 0.05
                     )
 
-                    WaveformSensitivityEqualizerView(config: $engine.waveformSensitivity)
-                        .disabled(engine.waveformSensitivity.useGlobalOnly)
-                        .opacity(engine.waveformSensitivity.useGlobalOnly ? 0.42 : 1.0)
-                        .animation(DroppyAnimation.state, value: engine.waveformSensitivity.useGlobalOnly)
-
                     DropletControlRow(
-                        title: "Waveform sensitivity values",
-                        infoTip: "Copy the current global and per-band waveform sensitivity values to your clipboard."
+                        title: "Settings preset",
+                        infoTip: "Copy or paste waveform sensitivity settings JSON, or reset to defaults (0.70x / 55%)."
                     ) {
                         HStack(spacing: 8) {
+                            if let feedback = pasteFeedback {
+                                Text(feedback == .pasted ? "Pasted" : "Unrecognised format")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(feedback == .pasted ? Color.green : Color.orange)
+                                    .transition(.opacity)
+                            }
+
                             Button("Reset") {
                                 withAnimation(DroppyAnimation.state) {
+                                    pasteFeedback = nil
                                     engine.resetWaveformSensitivity()
                                 }
                             }
                             .controlSize(.small)
                             .disabled(engine.waveformSensitivity == .default)
+
+                            Button {
+                                let ok = engine.pasteWaveformSensitivityFromClipboard()
+                                withAnimation(DroppyAnimation.state) {
+                                    pasteFeedback = ok ? .pasted : .unrecognised
+                                }
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 2_400_000_000)
+                                    withAnimation(DroppyAnimation.state) {
+                                        pasteFeedback = nil
+                                    }
+                                }
+                            } label: {
+                                Label("Paste settings", systemImage: "doc.on.clipboard")
+                            }
+                            .controlSize(.small)
 
                             Button {
                                 engine.copyWaveformSensitivityToClipboard()
@@ -1107,170 +1140,6 @@ private struct LiveWaveformSettingsPreviewCard: View {
     }
 }
 
-/// Interactive 5-band vertical sensitivity equalizer for testing live EQ waveform balance.
-private struct WaveformSensitivityEqualizerView: View {
-    @Binding var config: DropletWaveformSensitivityConfig
-
-    private enum Band: Int, CaseIterable, Identifiable {
-        case low, lowMid, mid, highMid, high
-
-        var id: Int { rawValue }
-        var title: String {
-            switch self {
-            case .low: return "LOW"
-            case .lowMid: return "LO-MID"
-            case .mid: return "MID"
-            case .highMid: return "HI-MID"
-            case .high: return "HIGH"
-            }
-        }
-        var frequencyLabel: String {
-            switch self {
-            case .low: return "45–160Hz"
-            case .lowMid: return "160–500Hz"
-            case .mid: return "500–1.6k"
-            case .highMid: return "1.6–5k"
-            case .high: return "5–16kHz"
-            }
-        }
-        var tint: Color {
-            switch self {
-            case .low: return Color(red: 0.0, green: 0.70, blue: 1.0)
-            case .lowMid: return Color(red: 0.42, green: 0.98, blue: 1.0)
-            case .mid: return Color(red: 0.15, green: 0.98, blue: 0.60)
-            case .highMid: return Color(red: 0.92, green: 1.0, blue: 0.39)
-            case .high: return Color(red: 0.99, green: 0.70, blue: 0.30)
-            }
-        }
-    }
-
-    private func value(for band: Band) -> Double {
-        switch band {
-        case .low: return config.lowSensitivity
-        case .lowMid: return config.lowMidSensitivity
-        case .mid: return config.midSensitivity
-        case .highMid: return config.highMidSensitivity
-        case .high: return config.highSensitivity
-        }
-    }
-
-    private func setValue(_ raw: Double, for band: Band) {
-        let clamped = DropletWaveformSensitivityConfig.clamp(raw, to: DropletWaveformSensitivityConfig.bandRange)
-        let stepped = (clamped * 20).rounded() / 20 // crisp 0.05x increments
-        switch band {
-        case .low: config.lowSensitivity = stepped
-        case .lowMid: config.lowMidSensitivity = stepped
-        case .mid: config.midSensitivity = stepped
-        case .highMid: config.highMidSensitivity = stepped
-        case .high: config.highSensitivity = stepped
-        }
-    }
-
-    private func normalized(for val: Double) -> CGFloat {
-        let range = DropletWaveformSensitivityConfig.bandRange
-        let span = max(range.upperBound - range.lowerBound, 0.001)
-        return CGFloat(min(max((val - range.lowerBound) / span, 0), 1))
-    }
-
-    private func valueForNormalized(_ norm: CGFloat) -> Double {
-        let range = DropletWaveformSensitivityConfig.bandRange
-        return range.lowerBound + Double(min(max(norm, 0), 1)) * (range.upperBound - range.lowerBound)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Per-band sensitivity equalizer")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("Drag bars · Double-click to reset to 1.00x")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-            }
-
-            HStack(spacing: 10) {
-                ForEach(Band.allCases) { band in
-                    let val = value(for: band)
-                    let norm = normalized(for: val)
-                    let unityNorm = normalized(for: 1.0)
-
-                    VStack(spacing: 6) {
-                        Text(String(format: "%.2fx", val))
-                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.primary)
-
-                        GeometryReader { geo in
-                            let h = max(geo.size.height, 1)
-                            let fillHeight = max(8, norm * h)
-                            let unityY = h * (1 - unityNorm)
-
-                            ZStack(alignment: .bottom) {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.primary.opacity(0.08))
-
-                                // 1.00x neutral reference tick
-                                Rectangle()
-                                    .fill(Color.primary.opacity(0.28))
-                                    .frame(height: 1)
-                                    .position(x: geo.size.width * 0.5, y: unityY)
-                                    .allowsHitTesting(false)
-
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [band.tint.opacity(0.92), band.tint.opacity(0.45)],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-                                    )
-                                    .frame(height: fillHeight)
-                                    .allowsHitTesting(false)
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { drag in
-                                        let nextNorm = 1 - min(max(drag.location.y / h, 0), 1)
-                                        setValue(valueForNormalized(nextNorm), for: band)
-                                    }
-                            )
-                            .onTapGesture(count: 2) {
-                                withAnimation(DroppyAnimation.state) {
-                                    setValue(1.0, for: band)
-                                }
-                            }
-                        }
-                        .frame(height: 112)
-
-                        VStack(spacing: 1) {
-                            Text(band.title)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.primary)
-                            Text(band.frequencyLabel)
-                                .font(.system(size: 9))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-            .padding(10)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.black.opacity(0.22))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-            )
-        }
-        .padding(.vertical, 4)
-    }
-}
-
 // MARK: - Sub-Page 4: Live Activity (Custom Dual-Style Setting)
 
 struct LiveActivitySettingsPage: View {
@@ -1484,7 +1353,7 @@ private struct LiveActivityStyleOptionCard: View {
             }
 
         case .expanded:
-            // Mini below-notch card mockup: 2-line left text ("Muted" / output name) + right large coral glyph
+            // Mini below-notch card mockup: unified top grey state ("Muted") + large bold white device name + coral glyph
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -1495,12 +1364,12 @@ private struct LiveActivityStyleOptionCard: View {
                     HStack(alignment: .center, spacing: 8) {
                         VStack(alignment: .leading, spacing: 1.5) {
                             Text("Muted")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.55))
                                 .lineLimit(1)
                             Text(outputName)
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(Self.muteCoral)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }

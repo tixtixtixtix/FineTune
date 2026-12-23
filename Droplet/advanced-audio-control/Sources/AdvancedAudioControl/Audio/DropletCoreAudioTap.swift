@@ -49,7 +49,7 @@ private final class DropletTapRenderState: @unchecked Sendable {
     private let lowMidNoiseWeights: UnsafeMutablePointer<Float>
     private let barNoiseState: UnsafeMutablePointer<Float>
 
-    var lowMidNoiseAmount: Float = 0.0
+    var lowMidNoiseAmount: Float = Float(DropletWaveformSensitivityConfig.default.lowMidNoise)
     private var noiseSeed: UInt32 = 0x6D2B_79F5
 
     private var ringWriteIndex: Int = 0
@@ -85,7 +85,10 @@ private final class DropletTapRenderState: @unchecked Sendable {
         binStarts.initialize(repeating: 1, count: Self.barCount)
         binEnds.initialize(repeating: 1, count: Self.barCount)
         barWeights.initialize(repeating: 1, count: Self.barCount)
-        sensitivityMultipliers.initialize(repeating: 1.0, count: Self.barCount)
+        sensitivityMultipliers.initialize(
+            repeating: Float(DropletWaveformSensitivityConfig.default.globalSensitivity),
+            count: Self.barCount
+        )
         lowMidNoiseWeights.initialize(repeating: 0.0, count: Self.barCount)
         barNoiseState.initialize(repeating: 0.0, count: Self.barCount)
 
