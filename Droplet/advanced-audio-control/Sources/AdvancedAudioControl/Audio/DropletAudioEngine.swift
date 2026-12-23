@@ -887,24 +887,119 @@ public final class DropletAudioEngine: ObservableObject {
         }
     }
 
+    private static let systemDaemonPrefixes: [String] = [
+        "com.apple.siri",
+        "com.apple.Siri",
+        "com.apple.assistant",
+        "com.apple.audio",
+        "com.apple.coreaudio",
+        "com.apple.mediaremote",
+        "com.apple.accessibility.heard",
+        "com.apple.hearingd",
+        "com.apple.voicebankingd",
+        "com.apple.systemsound",
+        "com.apple.FrontBoardServices",
+        "com.apple.frontboard",
+        "com.apple.springboard",
+        "com.apple.notificationcenter",
+        "com.apple.NotificationCenter",
+        "com.apple.UserNotifications",
+        "com.apple.usernotifications",
+        "com.apple.SpeechRecognitionCore",
+        "com.apple.speech",
+        "com.apple.dictation",
+        "com.apple.corespeech",
+        "com.apple.CoreSpeech",
+        "com.apple.VoiceControl",
+        "com.apple.voicecontrol"
+    ]
+
+    private static let systemDaemonNames: [String] = [
+        "systemsoundserverd",
+        "systemsoundserv",
+        "coreaudiod",
+        "audiomxd",
+        "speechrecognitiond",
+        "dictationd",
+        "corespeech"
+    ]
+
+    /// Known WebKit / XPC / Electron / Chromium helper suffixes appended to a host app's localized name.
+    private static let helperProcessSuffixes: [String] = [
+        " Graphics and Media",
+        " Web Content",
+        " Networking",
+        " Helper (Renderer)",
+        " Helper (GPU)",
+        " Helper (Audio)",
+        " Helper (Plugin)",
+        " Helper (Alerts)",
+        " Helper",
+        " GPU",
+        " Media",
+        " Audio",
+        " Renderer"
+    ]
+
+    private static func isSystemDaemon(bundleID: String?, name: String) -> Bool {
+        if let bundleID, systemDaemonPrefixes.contains(where: { bundleID.hasPrefix($0) }) {
+            return true
+        }
+        let lowered = name.lowercased()
+        return systemDaemonNames.contains(where: { lowered.hasPrefix($0) })
+    }
+
     public func refreshAudioApps() {
         let processObjects = readAudioProcessObjectList()
-        var groupedByParentPID: [pid_t: [AudioObjectID]] = [:]
+        let runningApps = NSWorkspace.shared.runningApplications
+        let runningAppsByPID = Dictionary(
+            runningApps.map { ($0.processIdentifier, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let regularApps = runningApps.filter {
+            $0.activationPolicy == .regular && $0.bundleURL?.pathExtension == "app"
+        }
+
+        var groupedByHostPID: [pid_t: [AudioObjectID]] = [:]
+        var resolvedAppByHostPID: [pid_t: NSRunningApplication] = [:]
+        var fallbackNameByHostPID: [pid_t: String] = [:]
+        let selfPID = getpid()
 
         for objID in processObjects {
             guard isProcessRunningAudio(objID),
                   let rawPID = readProcessPID(objID),
-                  rawPID > 0 else { continue }
+                  rawPID > 0,
+                  rawPID != selfPID else { continue }
 
-            // Skip Droppy itself / system daemons without UI
-            if rawPID == getpid() { continue }
-            let resolvedPID = resolveParentAppPID(for: rawPID)
-            if resolvedPID == getpid() { continue }
-            groupedByParentPID[resolvedPID, default: []].append(objID)
+            let caBundleID = readProcessBundleID(objID)
+            let rawApp = runningAppsByPID[rawPID]
+            let rawName = rawApp?.localizedName ?? processName(for: rawPID) ?? ""
+
+            if Self.isSystemDaemon(bundleID: caBundleID ?? rawApp?.bundleIdentifier, name: rawName) {
+                continue
+            }
+
+            if let hostApp = resolveHostApplication(
+                for: rawPID,
+                caBundleID: caBundleID,
+                runningAppsByPID: runningAppsByPID,
+                regularApps: regularApps
+            ) {
+                let hostPID = hostApp.processIdentifier
+                if hostPID == selfPID { continue }
+                groupedByHostPID[hostPID, default: []].append(objID)
+                resolvedAppByHostPID[hostPID] = hostApp
+            } else {
+                let cleanedName = Self.stripHelperSuffix(from: rawName)
+                groupedByHostPID[rawPID, default: []].append(objID)
+                if !cleanedName.isEmpty {
+                    fallbackNameByHostPID[rawPID] = cleanedName
+                }
+            }
         }
 
         var nextApps: [DropletAudioApp] = []
-        let activePIDs = Set(groupedByParentPID.keys)
+        let activePIDs = Set(groupedByHostPID.keys)
 
         // Tear down taps for exited apps
         for (pid, tap) in taps where !activePIDs.contains(pid) {
@@ -914,9 +1009,10 @@ public final class DropletAudioEngine: ObservableObject {
 
         let existingByPID = Dictionary(uniqueKeysWithValues: apps.map { ($0.id, $0) })
 
-        for (pid, objectIDs) in groupedByParentPID {
-            let running = NSRunningApplication(processIdentifier: pid)
-            let name = running?.localizedName ?? processName(for: pid) ?? "App \(pid)"
+        for (pid, objectIDs) in groupedByHostPID {
+            let running = resolvedAppByHostPID[pid] ?? runningAppsByPID[pid]
+            let rawDisplay = running?.localizedName ?? fallbackNameByHostPID[pid] ?? processName(for: pid) ?? "App \(pid)"
+            let name = Self.stripHelperSuffix(from: rawDisplay)
             let bundleID = running?.bundleIdentifier
             let persistenceID = bundleID ?? name
             let icon = running?.icon ?? NSImage(systemSymbolName: "app.fill", accessibilityDescription: name) ?? NSImage()
@@ -1470,18 +1566,109 @@ public final class DropletAudioEngine: ObservableObject {
         return pid
     }
 
-    /// Walks up helper-process ancestors using public `sysctl` (`KERN_PROC_PID`) until finding the user-facing GUI app.
-    private func resolveParentAppPID(for pid: pid_t) -> pid_t {
-        var current = pid
-        for _ in 0..<6 {
-            if let app = NSRunningApplication(processIdentifier: current),
-               app.activationPolicy == .regular {
-                return current
+    private func readProcessBundleID(_ objectID: AudioObjectID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(objectID, &addr) else { return nil }
+        var unmanaged: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &unmanaged) == noErr,
+              let bundleID = unmanaged?.takeRetainedValue() as String?,
+              !bundleID.isEmpty else { return nil }
+        return bundleID
+    }
+
+    private static func stripHelperSuffix(from name: String) -> String {
+        var trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in helperProcessSuffixes {
+            if trimmed.count > suffix.count,
+               trimmed.lowercased().hasSuffix(suffix.lowercased()) {
+                trimmed = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        return trimmed.isEmpty ? name : trimmed
+    }
+
+    /// Resolves any audio-producing process (including WebKit/WKWebView XPC services like
+    /// "Kaset Graphics and Media", Safari Web Content, or Electron/Chromium helpers) back to its
+    /// user-facing `.app` using 100% public AppKit, CoreAudio, and Darwin sysctl APIs.
+    private func resolveHostApplication(
+        for rawPID: pid_t,
+        caBundleID: String?,
+        runningAppsByPID: [pid_t: NSRunningApplication],
+        regularApps: [NSRunningApplication]
+    ) -> NSRunningApplication? {
+        // 1. Walk up ancestor PIDs (handles Electron / Chromium / Firefox / Discord helpers)
+        var current = rawPID
+        var visited = Set<pid_t>()
+        while current > 1 && !visited.contains(current) {
+            visited.insert(current)
+            if let app = runningAppsByPID[current],
+               app.activationPolicy == .regular,
+               app.bundleURL?.pathExtension == "app" {
+                return app
             }
             guard let parent = parentPID(of: current), parent > 1, parent != current else { break }
             current = parent
         }
-        return pid
+
+        let rawApp = runningAppsByPID[rawPID]
+
+        // 2. Check enclosing `.app` bundle path on executableURL or bundleURL
+        for url in [rawApp?.executableURL, rawApp?.bundleURL].compactMap({ $0 }) {
+            let comps = url.pathComponents
+            if let appIdx = comps.firstIndex(where: { $0.hasSuffix(".app") }) {
+                let outerPath = NSString.path(withComponents: Array(comps.prefix(through: appIdx)))
+                let outerURL = URL(fileURLWithPath: outerPath).standardizedFileURL
+                if let match = regularApps.first(where: { $0.bundleURL?.standardizedFileURL == outerURL }) {
+                    return match
+                }
+            }
+        }
+
+        // 3. Match WebKit / XPC helper display names (e.g. "Kaset Graphics and Media" -> "Kaset")
+        let candidateNames = [rawApp?.localizedName, processName(for: rawPID)]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+        for rawName in candidateNames {
+            let baseName = Self.stripHelperSuffix(from: rawName)
+            if let match = regularApps.first(where: { app in
+                if let loc = app.localizedName, loc.localizedCaseInsensitiveCompare(baseName) == .orderedSame {
+                    return true
+                }
+                if let bundleName = app.bundleURL?.deletingPathExtension().lastPathComponent,
+                   bundleName.localizedCaseInsensitiveCompare(baseName) == .orderedSame {
+                    return true
+                }
+                return false
+            }) {
+                return match
+            }
+        }
+
+        // 4. Match by bundle ID prefix (e.g. "com.vendor.app.helper" -> "com.vendor.app")
+        let candidateBundles = [caBundleID, rawApp?.bundleIdentifier].compactMap { $0 }
+        for bid in candidateBundles {
+            if let exact = regularApps.first(where: { $0.bundleIdentifier == bid }) {
+                return exact
+            }
+            if let prefixMatch = regularApps.first(where: {
+                guard let hostBID = $0.bundleIdentifier, !hostBID.isEmpty else { return false }
+                return bid.hasPrefix(hostBID + ".")
+            }) {
+                return prefixMatch
+            }
+        }
+
+        // 5. Fallback: return direct running app if it's a valid `.app` bundle (e.g. menu-bar/accessory apps like Klack)
+        if let rawApp, rawApp.bundleURL?.pathExtension == "app" {
+            return rawApp
+        }
+        return nil
     }
 
     private func parentPID(of pid: pid_t) -> pid_t? {

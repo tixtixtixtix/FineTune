@@ -54,10 +54,12 @@ struct AudioHUDTrailingWing: View {
     }
 }
 
-// MARK: - Shelf Widget
-// - Opened solo (`single`): Full notch-wrapped Expanded View (4 master buttons beside the notch,
-//   device selector pills, full auto-growing Apps Slider, Boost Mode & Inline 3-Band EQ)
-// - Placed on the shelf (`split`): Just the audio sliders, capped at ~2.5 items with a clean bottom fade
+// MARK: - Shelf Widget & Control Center
+// - Opened solo (`single`): Full notch-wrapped Expanded View (4 master buttons beside the notch)
+// - Tall Control Center card (`split`, height >= 145pt): Full Expanded-style view with small buttons
+//   floating in the bottom-right corner and a soft dark fade vignette around them
+// - Small Shelf card (`split`, height < 145pt): Just the audio sliders (~2.5 items) with a clean
+//   divider between system and app volumes and a bottom fade
 
 struct AudioControlShelfWidget: View {
     @ObservedObject var engine: DropletAudioEngine
@@ -70,10 +72,11 @@ struct AudioControlShelfWidget: View {
                 engine: engine,
                 layout: layout,
                 isPreview: layout.isPreview,
-                capAppsAtTwoAndHalf: false
+                capAppsAtTwoAndHalf: false,
+                controlsPlacement: .top
             )
         } split: {
-            AudioControlShelfSlidersContent(
+            AudioControlSplitOrControlCenterView(
                 engine: engine,
                 layout: layout,
                 onOpenExpanded: onOpenExpanded
@@ -82,9 +85,43 @@ struct AudioControlShelfWidget: View {
     }
 }
 
+private struct AudioControlSplitOrControlCenterView: View {
+    @ObservedObject var engine: DropletAudioEngine
+    let layout: ShelfWidgetLayout
+    let onOpenExpanded: () -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            if geo.size.height >= 116 {
+                // Control Center / Command Center card (2x4, 4x4, etc.):
+                // full expanded-style mixer with small floating buttons at bottom-right + seamless alpha pocket fade
+                AudioControlMixerContent(
+                    engine: engine,
+                    layout: layout,
+                    isPreview: layout.isPreview,
+                    capAppsAtTwoAndHalf: false,
+                    controlsPlacement: .bottomRightFloating
+                )
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            } else {
+                // Small / Shelf widget (<= 108pt): 2.5 audio sliders + hairline divider between system & app volumes
+                AudioControlShelfSlidersContent(
+                    engine: engine,
+                    layout: layout,
+                    maxViewportHeight: max(geo.size.height, 36),
+                    onOpenExpanded: onOpenExpanded
+                )
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
 private struct AudioControlShelfSlidersContent: View {
     @ObservedObject var engine: DropletAudioEngine
     let layout: ShelfWidgetLayout
+    let maxViewportHeight: CGFloat
     let onOpenExpanded: () -> Void
 
     private var devices: [DropletAudioDevice] {
@@ -104,7 +141,9 @@ private struct AudioControlShelfSlidersContent: View {
     }
 
     /// 2.5 sliders: 2 full 36pt pills (72pt) + 2 gaps (14pt) + half of 3rd pill (18pt) = 104pt.
-    private var shelfViewportHeight: CGFloat { 104 }
+    private var shelfViewportHeight: CGFloat {
+        min(maxViewportHeight, 104)
+    }
 
     var body: some View {
         Group {
@@ -157,6 +196,15 @@ private struct AudioControlShelfSlidersContent: View {
                 )
             }
 
+            // Crisp horizontal divider between system output devices and app sliders in the shelf view
+            if !devices.isEmpty && !activeApps.isEmpty {
+                Rectangle()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(height: 1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 1)
+            }
+
             ForEach(activeApps) { app in
                 AppVolumeSliderPill(
                     app: app,
@@ -196,7 +244,8 @@ struct AudioControlExpandedView: View {
                 engine: engine,
                 layout: layout,
                 isPreview: context.isPreview,
-                capAppsAtTwoAndHalf: false
+                capAppsAtTwoAndHalf: false,
+                controlsPlacement: .top
             )
             .padding(.horizontal, layout.isWrapped ? 0 : 12)
             .padding(.top, layout.isWrapped ? 0 : 8)
@@ -205,13 +254,89 @@ struct AudioControlExpandedView: View {
     }
 }
 
+// MARK: - Mode Switch Blur + Fade Transition (Matches Droppy Agents Droplet)
+
+private struct AudioModeBlurFadeModifier: ViewModifier {
+    let blur: CGFloat
+    let opacity: Double
+    let scale: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .blur(radius: blur)
+            .scaleEffect(scale)
+            .opacity(opacity)
+    }
+}
+
+private extension AnyTransition {
+    static var audioModeBlurFade: AnyTransition {
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let blurRadius: CGFloat = reduced ? 0 : 6
+        let scaleValue: CGFloat = reduced ? 1.0 : 0.985
+        return .asymmetric(
+            insertion: .modifier(
+                active: AudioModeBlurFadeModifier(blur: blurRadius, opacity: 0, scale: scaleValue),
+                identity: AudioModeBlurFadeModifier(blur: 0, opacity: 1, scale: 1)
+            )
+            .animation(.spring(response: 0.28, dampingFraction: 0.86)),
+            removal: .modifier(
+                active: AudioModeBlurFadeModifier(blur: blurRadius, opacity: 0, scale: scaleValue),
+                identity: AudioModeBlurFadeModifier(blur: 0, opacity: 1, scale: 1)
+            )
+            .animation(.easeOut(duration: 0.14))
+        )
+    }
+}
+
+/// Seamless alpha mask for Control Center / Command Center scroll views:
+/// feathers the bottom edge and carves a smooth, pill-shaped alpha pocket around the
+/// bottom-right floating buttons without painting any opaque black rectangles over the card.
+private struct ControlCenterButtonPocketMask: View {
+    let pocketWidth: CGFloat
+    let pocketHeight: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            VStack(spacing: 0) {
+                Color.black
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0.0),
+                        .init(color: .black.opacity(0.65), location: 0.65),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 16)
+            }
+
+            Capsule(style: .continuous)
+                .fill(Color.black)
+                .frame(width: pocketWidth, height: pocketHeight)
+                .blur(radius: 12)
+                .padding(.trailing, 2)
+                .padding(.bottom, 2)
+                .blendMode(.destinationOut)
+        }
+        .compositingGroup()
+    }
+}
+
 // MARK: - Shared Mixer Content
+
+private enum AudioMixerControlsPlacement {
+    case top
+    case bottomRightFloating
+}
 
 private struct AudioControlMixerContent: View {
     @ObservedObject var engine: DropletAudioEngine
     let layout: ShelfWidgetLayout
     let isPreview: Bool
     let capAppsAtTwoAndHalf: Bool
+    var controlsPlacement: AudioMixerControlsPlacement = .top
 
     private var devices: [DropletAudioDevice] {
         engine.displayedDevices(for: engine.selectedControlTab, isPreview: isPreview)
@@ -226,20 +351,61 @@ private struct AudioControlMixerContent: View {
     }
 
     private var controlDiameter: CGFloat {
-        layout.metrics.headerControlSize
+        controlsPlacement == .bottomRightFloating
+            ? layout.metrics.listRowControlSize
+            : layout.metrics.headerControlSize
     }
 
     private var controlSpacing: CGFloat {
-        layout.isWrapped ? 4 : min(layout.metrics.controlSpacing, 6)
+        if controlsPlacement == .bottomRightFloating {
+            return 5
+        }
+        return layout.isWrapped ? 4 : min(layout.metrics.controlSpacing, 6)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: layout.metrics.rowSpacing) {
-            topMasterControlBar
-            deviceSelectorSection
-            appsSliderSection
+        switch controlsPlacement {
+        case .top:
+            VStack(alignment: .leading, spacing: layout.metrics.rowSpacing) {
+                topMasterControlBar
+                modeTransitionedDevices
+                appsSliderSection
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+
+        case .bottomRightFloating:
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        modeTransitionedDevices
+                        appsSliderSection
+                    }
+                    .padding(.bottom, 34)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .mask {
+                    ControlCenterButtonPocketMask(pocketWidth: 126, pocketHeight: 32)
+                }
+
+                // Small master controls docked cleanly in the bottom-right corner
+                HStack(spacing: 8) {
+                    leftMasterControls
+                    rightMasterControls
+                }
+                .padding(.trailing, 4)
+                .padding(.bottom, 4)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private var modeTransitionedDevices: some View {
+        ZStack(alignment: .top) {
+            deviceSelectorSection
+                .id(engine.selectedControlTab)
+                .transition(.audioModeBlurFade)
+        }
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: engine.selectedControlTab)
     }
 
     // MARK: 1. Top Master Control Bar (Pushed Up Beside the Notch When Wrapped)
@@ -269,9 +435,13 @@ private struct AudioControlMixerContent: View {
         HStack(spacing: controlSpacing) {
             Button {
                 if engine.selectedControlTab == .output && engine.isGlobalMuted {
-                    engine.toggleGlobalMute()
+                    withAnimation(DroppyAnimation.state) {
+                        engine.toggleGlobalMute()
+                    }
                 } else {
-                    engine.selectedControlTab = .output
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                        engine.selectedControlTab = .output
+                    }
                 }
             } label: {
                 Image(systemName: engine.isGlobalMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
@@ -304,7 +474,9 @@ private struct AudioControlMixerContent: View {
                         engine.toggleMicMute()
                     }
                 } else {
-                    engine.selectedControlTab = .input
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                        engine.selectedControlTab = .input
+                    }
                 }
             } label: {
                 Image(systemName: engine.isMicMuted ? "mic.slash.fill" : "mic.fill")
@@ -452,6 +624,9 @@ private struct AudioControlMixerContent: View {
     }
 
     private var appsNeedsScroll: Bool {
+        if controlsPlacement == .bottomRightFloating {
+            return false // Control Center uses a single outer ScrollView
+        }
         if capAppsAtTwoAndHalf {
             return activeApps.count > 2
         }

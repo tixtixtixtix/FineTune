@@ -214,10 +214,11 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
         let soloHeight = min(max(exactMixerHeight(forWidth: width, isWrapped: isWrapped), 148), 520)
 
         let totalSplitSliders = engine.outputDevices.count + engine.apps.count
+        let hasSplitDivider = !engine.outputDevices.isEmpty && !engine.apps.isEmpty
         let splitHeight: CGFloat = {
             if totalSplitSliders <= 1 { return 36 }
-            if totalSplitSliders == 2 { return 79 }
-            return 104 // ~2.5 audio sliders with clean bottom fade
+            if totalSplitSliders == 2 { return hasSplitDivider ? 89 : 79 }
+            return 104 // ~2.5 audio sliders + system/app divider with clean bottom fade
         }()
 
         return [
