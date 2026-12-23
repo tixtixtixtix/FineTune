@@ -58,6 +58,9 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
             )
         )
         .dropFirst()
+        // @Published emits on willSet; receive(on: DispatchQueue.main) guarantees Droppy reads
+        // widgetDescriptors and expandedSurfaceSize AFTER the new apps/tab/EQ state is stored.
+        .receive(on: DispatchQueue.main)
         .sink { [weak self] _, _, _, _ in
             guard let self else { return }
             self.objectWillChange.send()
@@ -177,9 +180,9 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
     }
 
     /// Exact natural content height of `AudioControlMixerContent` so the notch chin hugs
-    /// the `Apps Slider` container with zero excess bottom margin and grows pill-by-pill as
-    /// audio apps appear, disappear, or expand their inline 3-band EQ.
-    private func exactMixerHeight(forWidth cardWidth: CGFloat, isWrapped: Bool) -> CGFloat {
+    /// the bottom card with zero excess black margin and resizes pill-by-pill as audio apps
+    /// appear, disappear, switch tabs, or toggle the inline 3-band EQ.
+    private func exactMixerHeight(forWidth cardWidth: CGFloat) -> CGFloat {
         let activeDevices = engine.selectedControlTab == .output ? engine.outputDevices : engine.inputDevices
         let devicesHeight: CGFloat
         if activeDevices.count > 4 {
@@ -189,7 +192,6 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
             devicesHeight = CGFloat(deviceCount) * 36 + CGFloat(max(deviceCount - 1, 0)) * 6
         }
 
-        let unwrappedPadding: CGFloat = isWrapped ? 0 : 16
         if engine.selectedControlTab == .input {
             let inputAppCount = engine.inputApps.count
             let inputAppsInnerHeight: CGFloat
@@ -201,14 +203,14 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
                 inputAppsInnerHeight = CGFloat(inputAppCount) * 36
                     + CGFloat(max(inputAppCount - 1, 0)) * 7
             }
-            // VStack(spacing: 8): header(34) + gap(8) + devices + gap(8) + App Inputs header(19) + card padding(14) + rows
-            return 34 + 8 + devicesHeight + 8 + 19 + 14 + inputAppsInnerHeight + unwrappedPadding
+            // VStack(spacing: 8): header(34) + gap(8) + devices + gap(8) + App Inputs header(17+5) + card pad(14) + rows
+            return 34 + 8 + devicesHeight + 8 + 22 + 14 + inputAppsInnerHeight
         }
 
         let hasEQ = engine.isEQMode && engine.selectedEQAppID != nil
         let eqCardWidth = max(cardWidth - 14, 240)
         // InlineThreeBandEqualizerView: 10pt top + graph (width / 2.02) + 18pt labels + 10pt bottom + 7pt VStack gap
-        let eqBlockHeight: CGFloat = hasEQ ? (ceil(eqCardWidth / 2.02) + 45) : 0
+        let eqBlockHeight: CGFloat = hasEQ ? (floor(eqCardWidth / 2.02) + 45) : 0
 
         let appCount = engine.apps.count
         let scrollThreshold = hasEQ ? 3 : 5
@@ -223,14 +225,13 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
                 + eqBlockHeight
         }
 
-        // VStack(spacing: 8): header(34) + gap(8) + devices + gap(8) + Apps header(14+5) + card padding(14) + appsInner
-        return 34 + 8 + devicesHeight + 8 + 19 + 14 + appsInnerHeight + unwrappedPadding
+        // VStack(spacing: 8): header(34) + gap(8) + devices + gap(8) + Apps header(13+5) + card pad(14) + appsInner
+        return 34 + 8 + devicesHeight + 8 + 18 + 14 + appsInnerHeight
     }
 
     public var widgetDescriptors: [ShelfWidgetDescriptor] {
-        let isWrapped = (host?.environment.notchGeometry.cutout ?? .notch) != .none
         let width = skinnyExpandedWidth
-        let soloHeight = min(max(exactMixerHeight(forWidth: width, isWrapped: isWrapped), 84), 520)
+        let soloHeight = min(max(exactMixerHeight(forWidth: width), 84), 464)
 
         let totalSplitSliders = engine.outputDevices.count + engine.apps.count
         let hasSplitDivider = !engine.outputDevices.isEmpty && !engine.apps.isEmpty
@@ -248,11 +249,11 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
                 layoutTraits: ShelfWidgetLayoutTraits(
                     single: ShelfWidgetModeSize(
                         width: width,
-                        height: .fitting(range: soloHeight...520)
+                        contentHeight: soloHeight
                     ),
                     split: ShelfWidgetModeSize(
                         width: 240,
-                        height: .fitting(range: splitHeight...108)
+                        contentHeight: splitHeight
                     ),
                     splitMinimumWidth: 190,
                     // Pushes the 2 left controls + 2 right controls (28 + 4 + 28 = 60pt each wing) up beside the notch
@@ -314,10 +315,8 @@ extension AdvancedAudioControlDroplet: ExpandedSurfaceHosting, ExpandedSurfacePr
 
     public func expandedSurfaceSize(_ id: ExpandedSurfaceID, fitting proposal: ExpandedSurfaceSizeProposal) -> CGSize? {
         guard id == Self.mixerExpandedSurfaceID else { return nil }
-        let isWrapped = (host?.environment.notchGeometry.cutout ?? .notch) != .none
         let desiredWidth = min(skinnyExpandedWidth, proposal.maximumSize.width)
-        let effectiveCardWidth = max(desiredWidth, proposal.standardSize.width)
-        let naturalHeight = exactMixerHeight(forWidth: effectiveCardWidth, isWrapped: isWrapped)
+        let naturalHeight = exactMixerHeight(forWidth: desiredWidth)
         let desiredHeight = min(max(84, naturalHeight), proposal.maximumSize.height)
         return CGSize(width: desiredWidth, height: desiredHeight)
     }

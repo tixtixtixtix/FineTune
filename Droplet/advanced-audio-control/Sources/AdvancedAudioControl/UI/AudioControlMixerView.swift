@@ -253,9 +253,6 @@ struct AudioControlExpandedView: View {
                 capAppsAtTwoAndHalf: false,
                 controlsPlacement: .top
             )
-            .padding(.horizontal, layout.isWrapped ? 0 : 12)
-            .padding(.top, layout.isWrapped ? 0 : 8)
-            .padding(.bottom, layout.isWrapped ? 0 : 8)
         }
         .onAppear {
             if !context.isPreview { engine.beginObservingSurface() }
@@ -715,7 +712,6 @@ private struct AudioControlMixerContent: View {
     }
 
     private var inputAppsSection: some View {
-        let assignable = isPreview ? [] : engine.assignableRunningAppsForInput()
         let availableInputs = engine.displayedDevices(for: .input, isPreview: isPreview)
 
         return VStack(alignment: .leading, spacing: 5) {
@@ -727,11 +723,21 @@ private struct AudioControlMixerContent: View {
 
                 Spacer(minLength: 4)
 
-                if !assignable.isEmpty && !availableInputs.isEmpty {
+                if !isPreview && !availableInputs.isEmpty {
                     DroppyKitLiquidMenuButton(
                         title: "Assign mic to app",
                         attachment: .topTrailing,
                         items: {
+                            let assignable = engine.assignableRunningAppsForInput()
+                            if assignable.isEmpty {
+                                return [
+                                    DropletLiquidMenuItem(
+                                        title: "All running apps listed",
+                                        systemImage: "checkmark.circle",
+                                        isEnabled: false
+                                    )
+                                ]
+                            }
                             let preferredMicUID = engine.activeInputUID.isEmpty
                                 ? availableInputs.first?.uid
                                 : engine.activeInputUID
@@ -1774,6 +1780,45 @@ private struct InlineThreeBandEqualizerView: View {
         }
     }
 
+    private static let midZoneGradient = Gradient(stops: [
+        .init(color: .white.opacity(0.00), location: 0.00),
+        .init(color: .white.opacity(0.05), location: 0.18),
+        .init(color: .white.opacity(0.13), location: 0.50),
+        .init(color: .white.opacity(0.05), location: 0.82),
+        .init(color: .white.opacity(0.00), location: 1.00)
+    ])
+
+    private static let dashStyle = StrokeStyle(lineWidth: 1, lineCap: .butt, dash: [2.5, 3.5])
+    private static let dashGradient = Gradient(stops: [
+        .init(color: .white.opacity(0.00), location: 0.00),
+        .init(color: .white.opacity(0.22), location: 0.12),
+        .init(color: .white.opacity(0.22), location: 0.88),
+        .init(color: .white.opacity(0.00), location: 1.00)
+    ])
+
+    private static let waveformGradient = Gradient(stops: [
+        .init(color: AudioMixerPalette.eqOrange, location: 0.000),  // #FDB34C
+        .init(color: AudioMixerPalette.eqYellow, location: 0.125),  // #EAFF64
+        .init(color: AudioMixerPalette.eqMint,   location: 0.250),  // #27F999
+        .init(color: AudioMixerPalette.eqCyan,   location: 0.375),  // #6AF9FF
+        .init(color: AudioMixerPalette.eqBlueLow, location: 0.500), // #00B2FF (center)
+        .init(color: AudioMixerPalette.eqCyan,   location: 0.625),  // #6AF9FF
+        .init(color: AudioMixerPalette.eqMint,   location: 0.750),  // #27F999
+        .init(color: AudioMixerPalette.eqYellow, location: 0.875),  // #EAFF64
+        .init(color: AudioMixerPalette.eqOrange, location: 1.000)   // #FDB34C
+    ])
+
+    private static let curveGradient = Gradient(stops: [
+        .init(color: AudioMixerPalette.eqOrange,  location: 0.00), // #FDB34C
+        .init(color: AudioMixerPalette.eqYellow,  location: 0.25), // #EAFF64
+        .init(color: AudioMixerPalette.eqMint,    location: 0.50), // #27F999
+        .init(color: AudioMixerPalette.eqCyan,    location: 0.75), // #6AF9FF
+        .init(color: AudioMixerPalette.eqBlueLow, location: 1.00)  // #00B2FF
+    ])
+
+    private static let curveBackingStyle = StrokeStyle(lineWidth: 6.0, lineCap: .round, lineJoin: .round)
+    private static let curveStrokeStyle = StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
+
     private func drawEQGraph(in ctx: inout GraphicsContext, size: CGSize, spectrum: [Double]) {
         let w = size.width
         let h = size.height
@@ -1789,50 +1834,36 @@ private struct InlineThreeBandEqualizerView: View {
         let pMid = CGPoint(x: midX, y: yPosition(forDB: eq.midDB, in: h))
         let pHigh = CGPoint(x: highX, y: yPosition(forDB: eq.highDB, in: h))
 
-        // 1. Subtle Vertical MID Zone Glow Band (matches "Background (without EQ & Waveform)" 1:1)
+        // 1. Subtle Vertical MID Zone Glow Band
         let zoneLeft = (lowX + midX) * 0.5
         let zoneRight = (midX + highX) * 0.5
         let zoneRect = CGRect(x: zoneLeft, y: 0, width: zoneRight - zoneLeft, height: h)
         ctx.fill(
             Path(zoneRect),
             with: .linearGradient(
-                Gradient(stops: [
-                    .init(color: .white.opacity(0.00), location: 0.00),
-                    .init(color: .white.opacity(0.05), location: 0.18),
-                    .init(color: .white.opacity(0.13), location: 0.50),
-                    .init(color: .white.opacity(0.05), location: 0.82),
-                    .init(color: .white.opacity(0.00), location: 1.00)
-                ]),
+                Self.midZoneGradient,
                 startPoint: CGPoint(x: midX, y: 0),
                 endPoint: CGPoint(x: midX, y: h)
             )
         )
 
-        // 2. Three Vertical Dashed Guide Lines aligned dead-center on LOW / MID / HIGH
-        let dashStyle = StrokeStyle(lineWidth: 1, lineCap: .butt, dash: [2.5, 3.5])
-        let dashGradient = Gradient(stops: [
-            .init(color: .white.opacity(0.00), location: 0.00),
-            .init(color: .white.opacity(0.22), location: 0.12),
-            .init(color: .white.opacity(0.22), location: 0.88),
-            .init(color: .white.opacity(0.00), location: 1.00)
-        ])
+        // 2. Three Vertical Dashed Guide Lines batched into one single stroke call
+        var dashedLines = Path()
         for xPos in [lowX, midX, highX] {
-            var dashed = Path()
-            dashed.move(to: CGPoint(x: xPos, y: 2))
-            dashed.addLine(to: CGPoint(x: xPos, y: h - 2))
-            ctx.stroke(
-                dashed,
-                with: .linearGradient(
-                    dashGradient,
-                    startPoint: CGPoint(x: xPos, y: 2),
-                    endPoint: CGPoint(x: xPos, y: h - 2)
-                ),
-                style: dashStyle
-            )
+            dashedLines.move(to: CGPoint(x: xPos, y: 2))
+            dashedLines.addLine(to: CGPoint(x: xPos, y: h - 2))
         }
+        ctx.stroke(
+            dashedLines,
+            with: .linearGradient(
+                Self.dashGradient,
+                startPoint: CGPoint(x: 0, y: 2),
+                endPoint: CGPoint(x: 0, y: h - 2)
+            ),
+            style: Self.dashStyle
+        )
 
-        // 3. Live 52-Bar Mirrored Multicolor Spectrum (exact 9-stop symmetric PDF gradient)
-        // Keeps the live waveform at the exact same ~242.5pt visual width even as the expanded droplet narrows.
+        // 3. Live 52-Bar Mirrored Multicolor Spectrum batched into ONE GPU fill call (52x fewer draw calls)
         let barCount = DropletThreeBandEQ.spectrumBarCount
         let plotWidth = max(plotRight - plotLeft, 1)
         let targetBarWidth: CGFloat = 2.8
@@ -1846,39 +1877,33 @@ private struct InlineThreeBandEqualizerView: View {
         let maxBarSpan = max(h - 10, 1)
         let gradTopY = midY - maxBarSpan * 0.5
         let gradBottomY = midY + maxBarSpan * 0.5
+        let barCorner = barWidth * 0.5
+        let stepX = barWidth + gap
 
-        let waveformGradient = Gradient(stops: [
-            .init(color: AudioMixerPalette.eqOrange, location: 0.000),  // #FDB34C
-            .init(color: AudioMixerPalette.eqYellow, location: 0.125),  // #EAFF64
-            .init(color: AudioMixerPalette.eqMint,   location: 0.250),  // #27F999
-            .init(color: AudioMixerPalette.eqCyan,   location: 0.375),  // #6AF9FF
-            .init(color: AudioMixerPalette.eqBlueLow, location: 0.500), // #00B2FF (center)
-            .init(color: AudioMixerPalette.eqCyan,   location: 0.625),  // #6AF9FF
-            .init(color: AudioMixerPalette.eqMint,   location: 0.750),  // #27F999
-            .init(color: AudioMixerPalette.eqYellow, location: 0.875),  // #EAFF64
-            .init(color: AudioMixerPalette.eqOrange, location: 1.000)   // #FDB34C
-        ])
-
+        var barsPath = Path()
+        let specCount = spectrum.count
+        var hasAnyBar = false
         for i in 0..<barCount {
-            let energy = i < spectrum.count ? spectrum[i] : 0.0
-            // Clean silent state matches "Without Audio Waveform" 1:1 (no centerline clutter when silent)
+            let energy = i < specCount ? spectrum[i] : 0.0
             guard energy > 0.014 else { continue }
+            hasAnyBar = true
             let clamped = min(max(energy, 0.0), 1.0)
             let barHeight = max(barWidth * 1.4, CGFloat(clamped) * maxBarSpan)
-            let x = startX + CGFloat(i) * (barWidth + gap)
             let rect = CGRect(
-                x: x,
+                x: startX + CGFloat(i) * stepX,
                 y: midY - barHeight * 0.5,
                 width: barWidth,
                 height: barHeight
             )
-            let barPath = Path(roundedRect: rect, cornerRadius: barWidth * 0.5)
+            barsPath.addRoundedRect(in: rect, cornerSize: CGSize(width: barCorner, height: barCorner))
+        }
+        if hasAnyBar {
             ctx.fill(
-                barPath,
+                barsPath,
                 with: .linearGradient(
-                    waveformGradient,
-                    startPoint: CGPoint(x: rect.midX, y: gradTopY),
-                    endPoint: CGPoint(x: rect.midX, y: gradBottomY)
+                    Self.waveformGradient,
+                    startPoint: CGPoint(x: 0, y: gradTopY),
+                    endPoint: CGPoint(x: 0, y: gradBottomY)
                 )
             )
         }
@@ -1904,29 +1929,19 @@ private struct InlineThreeBandEqualizerView: View {
 
         curvePath.addLine(to: CGPoint(x: plotRight, y: pHigh.y))
 
-        // Crisp #111111 cutout backing underneath the colored curve so it separates cleanly from dense bars
         ctx.stroke(
             curvePath,
             with: .color(AudioMixerPalette.eqCardCharcoal.opacity(0.92)),
-            style: StrokeStyle(lineWidth: 6.0, lineCap: .round, lineJoin: .round)
+            style: Self.curveBackingStyle
         )
-
-        // Exact 5-stop PDF height-mapped curve gradient
-        let curveGradient = Gradient(stops: [
-            .init(color: AudioMixerPalette.eqOrange,  location: 0.00), // #FDB34C
-            .init(color: AudioMixerPalette.eqYellow,  location: 0.25), // #EAFF64
-            .init(color: AudioMixerPalette.eqMint,    location: 0.50), // #27F999
-            .init(color: AudioMixerPalette.eqCyan,    location: 0.75), // #6AF9FF
-            .init(color: AudioMixerPalette.eqBlueLow, location: 1.00)  // #00B2FF
-        ])
         ctx.stroke(
             curvePath,
             with: .linearGradient(
-                curveGradient,
+                Self.curveGradient,
                 startPoint: CGPoint(x: 0, y: verticalInset),
                 endPoint: CGPoint(x: 0, y: h - verticalInset)
             ),
-            style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
+            style: Self.curveStrokeStyle
         )
     }
 

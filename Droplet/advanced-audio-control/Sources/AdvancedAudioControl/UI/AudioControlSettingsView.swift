@@ -538,7 +538,7 @@ struct OutputPerAppSettingsPage: View {
                 HStack {
                     Spacer()
                     AddInputAppButton(
-                        apps: engine.assignableRunningAppsForInput(),
+                        appsProvider: { engine.assignableRunningAppsForInput() },
                         hasInputs: !engine.inputDevices.isEmpty,
                         onAdd: { app in
                             let defaultTarget = engine.activeInputUID.isEmpty
@@ -612,7 +612,7 @@ struct OutputPerAppSettingsPage: View {
 }
 
 private struct AddInputAppButton: View {
-    let apps: [DropletAssignableApp]
+    let appsProvider: () -> [DropletAssignableApp]
     let hasInputs: Bool
     let onAdd: (DropletAssignableApp) -> Void
 
@@ -621,6 +621,7 @@ private struct AddInputAppButton: View {
             title: "Add app",
             attachment: .topTrailing,
             items: {
+                let apps = appsProvider()
                 if apps.isEmpty || !hasInputs {
                     return [
                         DropletLiquidMenuItem(
@@ -645,7 +646,7 @@ private struct AddInputAppButton: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9.5, weight: .semibold))
             }
-            .foregroundStyle((apps.isEmpty || !hasInputs) ? .tertiary : .secondary)
+            .foregroundStyle(!hasInputs ? .tertiary : .secondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
             .background(
@@ -657,7 +658,7 @@ private struct AddInputAppButton: View {
                     .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
             )
         }
-        .disabled(apps.isEmpty || !hasInputs)
+        .disabled(!hasInputs)
     }
 }
 

@@ -93,9 +93,16 @@ enum DropletBiquadMath {
 final class DropletBiquadEQProcessor: @unchecked Sendable {
     private let maxSections = DropletThreeBandEQ.bandCount
     private let maxFrames = 4096
+    private static let ringCapacity = 32
+    private static let ringMask = ringCapacity - 1
 
     private var activeSetup: vDSP_biquad_Setup?
-    private var retiredSetups: [vDSP_biquad_Setup] = []
+    /// Pre-allocated lock-free ring buffer for main->RT setup handoff.
+    /// Main thread writes slots and frees entries >= 16 generations old; RT thread ONLY reads.
+    private let setupRing: UnsafeMutablePointer<vDSP_biquad_Setup?>
+    private var writeGeneration: Int = 0
+    private var publishedGeneration: Int = 0
+    private var appliedGeneration: Int = 0
     private var delayLeft: UnsafeMutablePointer<Float>
     private var delayRight: UnsafeMutablePointer<Float>
     private var leftIn: UnsafeMutablePointer<Float>
@@ -104,15 +111,15 @@ final class DropletBiquadEQProcessor: @unchecked Sendable {
     private var rightOut: UnsafeMutablePointer<Float>
 
     private var _sampleRate: Double
-    private var _isEnabled: Bool = true
+    private var _isEnabled: Bool = false
     private var _currentEQ: DropletThreeBandEQ = .flat
-
-    /// Lock-free single-slot swap pointer guarded by simple atomic flag for main->RT handoff.
-    private var pendingSetup: vDSP_biquad_Setup?
-    private var hasPendingSetup: Bool = false
+    private var hasInitializedSetup: Bool = false
 
     init(sampleRate: Double) {
         self._sampleRate = sampleRate > 0 ? sampleRate : 48_000
+        setupRing = .allocate(capacity: Self.ringCapacity)
+        setupRing.initialize(repeating: nil, count: Self.ringCapacity)
+
         let delayLen = (maxSections * 2) + 2
         delayLeft = .allocate(capacity: delayLen)
         delayRight = .allocate(capacity: delayLen)
@@ -132,15 +139,13 @@ final class DropletBiquadEQProcessor: @unchecked Sendable {
     }
 
     deinit {
-        if let setup = activeSetup {
-            vDSP_biquad_DestroySetup(setup)
+        for i in 0..<Self.ringCapacity {
+            if let setup = setupRing[i] {
+                vDSP_biquad_DestroySetup(setup)
+                setupRing[i] = nil
+            }
         }
-        if let pending = pendingSetup {
-            vDSP_biquad_DestroySetup(pending)
-        }
-        for setup in retiredSetups {
-            vDSP_biquad_DestroySetup(setup)
-        }
+        setupRing.deallocate()
         delayLeft.deallocate()
         delayRight.deallocate()
         leftIn.deallocate()
@@ -149,27 +154,38 @@ final class DropletBiquadEQProcessor: @unchecked Sendable {
         rightOut.deallocate()
     }
 
-    func updateEQ(_ eq: DropletThreeBandEQ) {
+    func updateEQ(_ eq: DropletThreeBandEQ, force: Bool = false) {
+        if hasInitializedSetup && !force,
+           eq.isEnabled == _currentEQ.isEnabled,
+           abs(eq.lowDB - _currentEQ.lowDB) < 0.05,
+           abs(eq.midDB - _currentEQ.midDB) < 0.05,
+           abs(eq.highDB - _currentEQ.highDB) < 0.05 {
+            return
+        }
+        hasInitializedSetup = true
         _currentEQ = eq
         _isEnabled = eq.isEnabled && (abs(eq.lowDB) > 0.05 || abs(eq.midDB) > 0.05 || abs(eq.highDB) > 0.05)
+
+        // Skip expensive setup rebuild if bypassed/flat after initial setup
+        guard _isEnabled || activeSetup == nil else { return }
 
         let coeffs = DropletBiquadMath.coefficientsForTenBands(
             gains: eq.tenBandGainsDB,
             sampleRate: _sampleRate
         )
-        let setup = coeffs.withUnsafeBufferPointer { ptr in
+        guard let setup = coeffs.withUnsafeBufferPointer({ ptr in
             vDSP_biquad_CreateSetup(ptr.baseAddress!, vDSP_Length(maxSections))
-        }
-        if let oldPending = pendingSetup {
-            retiredSetups.append(oldPending)
-        }
-        pendingSetup = setup
-        hasPendingSetup = true
+        }) else { return }
 
-        // Keep retired list bounded (only freed safely once older than several audio buffers)
-        while retiredSetups.count > 8 {
-            vDSP_biquad_DestroySetup(retiredSetups.removeFirst())
+        let nextGen = writeGeneration + 1
+        let slot = nextGen & Self.ringMask
+        // Destroy any stale setup occupying this ring slot (at least 32 generations old) on the main thread
+        if let stale = setupRing[slot] {
+            vDSP_biquad_DestroySetup(stale)
         }
+        setupRing[slot] = setup
+        writeGeneration = nextGen
+        publishedGeneration = nextGen
     }
 
     func updateSampleRate(_ rate: Double) {
@@ -178,18 +194,18 @@ final class DropletBiquadEQProcessor: @unchecked Sendable {
         let delayLen = (maxSections * 2) + 2
         delayLeft.update(repeating: 0, count: delayLen)
         delayRight.update(repeating: 0, count: delayLen)
-        updateEQ(_currentEQ)
+        updateEQ(_currentEQ, force: true)
     }
 
     /// Processes interleaved stereo Float32 audio in-place on the HAL I/O thread.
+    /// Strictly zero heap allocations, zero locks, and zero Objective-C calls.
     func processInterleavedStereo(_ buffer: UnsafeMutablePointer<Float>, frameCount: Int) {
-        if hasPendingSetup, let next = pendingSetup {
-            if let old = activeSetup {
-                retiredSetups.append(old)
+        let latestGen = publishedGeneration
+        if latestGen != appliedGeneration {
+            if let next = setupRing[latestGen & Self.ringMask] {
+                activeSetup = next
             }
-            activeSetup = next
-            pendingSetup = nil
-            hasPendingSetup = false
+            appliedGeneration = latestGen
         }
 
         guard _isEnabled, let setup = activeSetup, frameCount > 0 else { return }
