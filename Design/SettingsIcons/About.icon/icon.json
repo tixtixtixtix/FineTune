@@ -1,0 +1,66 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.13500,0.14000,0.16000,1.00000",
+      "srgb:0.04000,0.04200,0.05200,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "name": "InfoGlyph",
+      "layers": [
+        {
+          "name": "InfoGlyph",
+          "image-name": "info-glyph.svg",
+          "glass": true,
+          "specular": true,
+          "fill": {
+            "linear-gradient": [
+              "srgb:1.00000,1.00000,1.00000,1.00000",
+              "srgb:0.84706,0.87059,0.91373,1.00000"
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.45
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.22
+      }
+    },
+    {
+      "name": "InfoRing",
+      "layers": [
+        {
+          "name": "InfoRing",
+          "image-name": "info-ring.svg",
+          "glass": true,
+          "specular": true,
+          "fill": {
+            "linear-gradient": [
+              "srgb:0.96078,0.96863,0.98431,1.00000",
+              "srgb:0.69804,0.72941,0.78824,1.00000"
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.45
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.38
+      }
+    }
+  ],
+  "supported-platforms": {
+    "circles": [
+      "watchOS"
+    ],
+    "squares": "shared"
+  }
+}

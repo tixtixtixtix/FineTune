@@ -1,0 +1,1603 @@
+//
+//  AudioControlMixerView.swift
+//  AdvancedAudioControl
+//
+//  Notch UI for the Advanced Audio Control Droplet:
+//  - Top Master Control Bar pushed up beside the notch/camera cutout via ShelfWidgetNotchWrapRow:
+//      * Left wing: Speaker Output (speaker.wave.2.fill) + Microphone Input (mic.fill)
+//      * Right wing: Equalizer Mode (slider.vertical.3) + Boost Mode (bolt.fill)
+//      * Zero expand button clutter
+//  - Shelf Widget: device sliders + Apps Slider capped at ~2.5 items with a clean bottom fade
+//    indicating scrollability
+//  - Expanded Surface: full mixer that grows dynamically as apps accumulate (all apps + inline EQ)
+//  - Boost Mode (0-200% proportional scaling, 100% white midpoint line, amber boosted accents)
+//  - Equalizer Mode & Inline 3-Band Equalizer View (LOW / MID / HIGH draggable curve + spectrum)
+//
+//  Preferred Devices is intentionally excluded here and lives exclusively in Settings.
+//
+
+import AppKit
+import DroppyKit
+import SwiftUI
+
+// MARK: - Live Morphing HUD Wings (Boost <-> Mute In-Place Transitions)
+
+struct AudioHUDLeadingWing: View {
+    @ObservedObject var engine: DropletAudioEngine
+
+    var body: some View {
+        ZStack {
+            Image(systemName: engine.hudState.symbol)
+                .font(.system(size: DroppyLiveActivityMetrics.iconSize, weight: .semibold))
+                .foregroundStyle(engine.hudState.symbolColor)
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .frame(width: DroppyLiveActivityMetrics.iconSize + 4, height: DroppyLiveActivityMetrics.iconSize + 4)
+        .animation(DroppyAnimation.state, value: engine.hudState)
+    }
+}
+
+struct AudioHUDTrailingWing: View {
+    @ObservedObject var engine: DropletAudioEngine
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            Text(verbatim: engine.hudState.trailingText)
+                .id(engine.hudState.key)
+                .font(.system(size: DroppyLiveActivityMetrics.labelFontSize, weight: .semibold).monospacedDigit())
+                .foregroundStyle(engine.hudState.trailingColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .transition(DroppyTransition.compactContent)
+        }
+        .animation(DroppyAnimation.state, value: engine.hudState)
+    }
+}
+
+// MARK: - Shelf Widget
+// - Opened solo (`single`): Full notch-wrapped Expanded View (4 master buttons beside the notch,
+//   device selector pills, full auto-growing Apps Slider, Boost Mode & Inline 3-Band EQ)
+// - Placed on the shelf (`split`): Just the audio sliders, capped at ~2.5 items with a clean bottom fade
+
+struct AudioControlShelfWidget: View {
+    @ObservedObject var engine: DropletAudioEngine
+    let layout: ShelfWidgetLayout
+    let onOpenExpanded: () -> Void
+
+    var body: some View {
+        DropletWidgetComposition {
+            AudioControlMixerContent(
+                engine: engine,
+                layout: layout,
+                isPreview: layout.isPreview,
+                capAppsAtTwoAndHalf: false
+            )
+        } split: {
+            AudioControlShelfSlidersContent(
+                engine: engine,
+                layout: layout,
+                onOpenExpanded: onOpenExpanded
+            )
+        }
+    }
+}
+
+private struct AudioControlShelfSlidersContent: View {
+    @ObservedObject var engine: DropletAudioEngine
+    let layout: ShelfWidgetLayout
+    let onOpenExpanded: () -> Void
+
+    private var devices: [DropletAudioDevice] {
+        engine.displayedDevices(for: .output, isPreview: layout.isPreview)
+    }
+
+    private var activeUID: String {
+        engine.displayedActiveUID(for: .output, isPreview: layout.isPreview)
+    }
+
+    private var activeApps: [DropletAudioApp] {
+        engine.displayedApps(isPreview: layout.isPreview)
+    }
+
+    private var totalSliderCount: Int {
+        devices.count + activeApps.count
+    }
+
+    /// 2.5 sliders: 2 full 36pt pills (72pt) + 2 gaps (14pt) + half of 3rd pill (18pt) = 104pt.
+    private var shelfViewportHeight: CGFloat { 104 }
+
+    var body: some View {
+        Group {
+            if totalSliderCount == 0 {
+                HStack(spacing: 8) {
+                    Image(systemName: "speaker.wave.2.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.5))
+                    Text("No active audio sliders")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.08))
+                )
+            } else if totalSliderCount > 2 {
+                ScrollView(.vertical, showsIndicators: false) {
+                    slidersStack
+                        .padding(.bottom, 16)
+                }
+                .frame(minHeight: shelfViewportHeight, maxHeight: shelfViewportHeight)
+                .modifier(BottomScrollFadeModifier(fadeHeight: 28))
+            } else {
+                slidersStack
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private var slidersStack: some View {
+        VStack(spacing: 7) {
+            ForEach(devices) { device in
+                DeviceVolumeSliderPill(
+                    device: device,
+                    isActive: device.uid == activeUID,
+                    isGlobalMaster: device.uid == engine.resolvedGlobalMasterUID,
+                    isGlobalMuted: engine.isGlobalMuted,
+                    isBoostMode: engine.isBoostMode,
+                    isEQMode: false,
+                    onSelect: { engine.selectOutputDevice(device.uid) },
+                    onSetVolume: { engine.setDeviceVolume(device.uid, isInput: false, to: $0) },
+                    onSetGlobalMaster: { engine.setGlobalMaster(deviceUID: device.uid) },
+                    onToggleMute: { engine.toggleDeviceMute(device.uid, isInput: false) },
+                    onToggleEQ: onOpenExpanded,
+                    onOpenExpanded: onOpenExpanded
+                )
+            }
+
+            ForEach(activeApps) { app in
+                AppVolumeSliderPill(
+                    app: app,
+                    indicator: engine.outputIndicator(for: app),
+                    outputDevices: devices,
+                    globalMasterName: engine.resolvedGlobalMasterName,
+                    isGlobalMuted: engine.isGlobalMuted,
+                    isBoostMode: engine.isBoostMode,
+                    isEQMode: false,
+                    isSelectedForEQ: false,
+                    onSetVolume: { engine.setAppVolume(pid: app.id, gain: $0) },
+                    onRouteToDevice: { engine.setAppRoute(pid: app.id, deviceUID: $0) },
+                    onToggleMute: { engine.toggleAppMute(pid: app.id) },
+                    onToggleEQ: {
+                        engine.isEQMode = true
+                        engine.selectedEQAppID = app.id
+                        onOpenExpanded()
+                    },
+                    onResetEQ: { engine.resetAppEQ(pid: app.id) },
+                    onOpenExpanded: onOpenExpanded
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Expanded Surface (Full Auto-Growing Mixer & Inline 3-Band EQ)
+
+struct AudioControlExpandedView: View {
+    @ObservedObject var engine: DropletAudioEngine
+    let context: ExpandedSurfaceContext
+
+    var body: some View {
+        let layout = context.shelfWidgetLayout(usesAdaptiveForegrounds: false)
+        ExpandedSurfaceBox(context: context) {
+            AudioControlMixerContent(
+                engine: engine,
+                layout: layout,
+                isPreview: context.isPreview,
+                capAppsAtTwoAndHalf: false
+            )
+            .padding(.horizontal, layout.isWrapped ? 0 : 12)
+            .padding(.top, layout.isWrapped ? 0 : 8)
+            .padding(.bottom, layout.isWrapped ? 0 : 8)
+        }
+    }
+}
+
+// MARK: - Shared Mixer Content
+
+private struct AudioControlMixerContent: View {
+    @ObservedObject var engine: DropletAudioEngine
+    let layout: ShelfWidgetLayout
+    let isPreview: Bool
+    let capAppsAtTwoAndHalf: Bool
+
+    private var devices: [DropletAudioDevice] {
+        engine.displayedDevices(for: engine.selectedControlTab, isPreview: isPreview)
+    }
+
+    private var activeUID: String {
+        engine.displayedActiveUID(for: engine.selectedControlTab, isPreview: isPreview)
+    }
+
+    private var activeApps: [DropletAudioApp] {
+        engine.displayedApps(isPreview: isPreview)
+    }
+
+    private var controlDiameter: CGFloat {
+        layout.metrics.headerControlSize
+    }
+
+    private var controlSpacing: CGFloat {
+        layout.isWrapped ? 4 : min(layout.metrics.controlSpacing, 6)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: layout.metrics.rowSpacing) {
+            topMasterControlBar
+            deviceSelectorSection
+            appsSliderSection
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    // MARK: 1. Top Master Control Bar (Pushed Up Beside the Notch When Wrapped)
+
+    private var topMasterControlBar: some View {
+        Group {
+            if let wrap = layout.notchWrap {
+                ShelfWidgetNotchWrapRow(wrap) {
+                    leftMasterControls
+                } trailing: {
+                    rightMasterControls
+                }
+            } else {
+                HStack(spacing: controlSpacing) {
+                    leftMasterControls
+                    Spacer(minLength: 6)
+                    rightMasterControls
+                }
+                .frame(height: layout.metrics.headerHeight)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .preference(key: ShelfWidgetHeaderPresenceKey.self, value: true)
+    }
+
+    private var leftMasterControls: some View {
+        HStack(spacing: controlSpacing) {
+            Button {
+                if engine.selectedControlTab == .output && engine.isGlobalMuted {
+                    engine.toggleGlobalMute()
+                } else {
+                    engine.selectedControlTab = .output
+                }
+            } label: {
+                Image(systemName: engine.isGlobalMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(DroppyWashCircleButtonStyle(
+                diameter: controlDiameter,
+                tone: engine.isGlobalMuted
+                    ? .accent(AudioMixerPalette.muteRed)
+                    : (engine.selectedControlTab == .output ? .accent(.white.opacity(0.85)) : .neutral),
+                usesAdaptiveForegrounds: layout.usesAdaptiveForegrounds
+            ))
+            .animation(DroppyAnimation.state, value: engine.isGlobalMuted)
+            .animation(DroppyAnimation.state, value: engine.selectedControlTab)
+            .dropletContextMenu("Speaker Output") {
+                [
+                    DropletLiquidMenuItem(
+                        title: engine.isGlobalMuted ? "Unmute Global Output" : "Mute Global Output",
+                        systemImage: engine.isGlobalMuted ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                        action: { engine.toggleGlobalMute() }
+                    )
+                ]
+            }
+            .help(engine.isGlobalMuted ? "Global Mute On — Click to unmute" : "Output devices (right-click to mute)")
+            .accessibilityLabel(engine.isGlobalMuted ? "Global Mute On" : "Output devices")
+
+            Button {
+                if engine.selectedControlTab == .input && engine.isMicMuted {
+                    withAnimation(DroppyAnimation.state) {
+                        engine.toggleMicMute()
+                    }
+                } else {
+                    engine.selectedControlTab = .input
+                }
+            } label: {
+                Image(systemName: engine.isMicMuted ? "mic.slash.fill" : "mic.fill")
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(DroppyWashCircleButtonStyle(
+                diameter: controlDiameter,
+                tone: engine.isMicMuted
+                    ? .accent(AudioMixerPalette.muteRed)
+                    : (engine.selectedControlTab == .input ? .accent(.white.opacity(0.85)) : .neutral),
+                usesAdaptiveForegrounds: layout.usesAdaptiveForegrounds
+            ))
+            .animation(DroppyAnimation.state, value: engine.isMicMuted)
+            .animation(DroppyAnimation.state, value: engine.selectedControlTab)
+            .dropletContextMenu("Microphone Input") {
+                [
+                    DropletLiquidMenuItem(
+                        title: engine.isMicMuted ? "Unmute Microphone" : "Mute Microphone",
+                        systemImage: engine.isMicMuted ? "mic.fill" : "mic.slash.fill",
+                        action: {
+                            withAnimation(DroppyAnimation.state) {
+                                engine.toggleMicMute()
+                            }
+                        }
+                    )
+                ]
+            }
+            .help(engine.isMicMuted ? "Microphone Muted — Click to unmute" : "Input devices (right-click to mute)")
+            .accessibilityLabel(engine.isMicMuted ? "Microphone muted" : "Input devices")
+        }
+    }
+
+    private var rightMasterControls: some View {
+        HStack(spacing: controlSpacing) {
+            Button {
+                withAnimation(DroppyAnimation.state) {
+                    engine.isEQMode.toggle()
+                }
+            } label: {
+                Image(systemName: "slider.vertical.3")
+            }
+            .buttonStyle(DroppyWashCircleButtonStyle(
+                diameter: controlDiameter,
+                tone: engine.isEQMode ? .accent(AudioMixerPalette.eqBlue) : .neutral,
+                usesAdaptiveForegrounds: layout.usesAdaptiveForegrounds
+            ))
+            .animation(DroppyAnimation.state, value: engine.isEQMode)
+            .help("Equalizer Mode")
+            .accessibilityLabel("Equalizer Mode")
+
+            Button {
+                withAnimation(DroppyAnimation.state) {
+                    engine.isBoostMode.toggle()
+                }
+            } label: {
+                Image(systemName: "bolt.fill")
+            }
+            .buttonStyle(DroppyWashCircleButtonStyle(
+                diameter: controlDiameter,
+                tone: engine.isBoostMode ? .accent(AudioMixerPalette.boostAmber) : .neutral,
+                usesAdaptiveForegrounds: layout.usesAdaptiveForegrounds
+            ))
+            .animation(DroppyAnimation.state, value: engine.isBoostMode)
+            .help("Boost Mode (0–200%)")
+            .accessibilityLabel("Boost Mode")
+        }
+    }
+
+    // MARK: 2. Output / Input Device Selector Pills
+
+    private var deviceSelectorSection: some View {
+        let maxVisibleDevices = capAppsAtTwoAndHalf ? (layout.isSplit ? 1 : 2) : 4
+        let needsDeviceScroll = devices.count > maxVisibleDevices
+        let deviceList = VStack(spacing: 6) {
+            if devices.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: engine.selectedControlTab == .output ? "speaker.slash.fill" : "mic.slash.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text(engine.selectedControlTab == .output ? "No output devices found" : "No input devices found")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.08))
+                )
+            } else {
+                ForEach(devices) { device in
+                    DeviceVolumeSliderPill(
+                        device: device,
+                        isActive: device.uid == activeUID,
+                        isGlobalMaster: !device.isInput && device.uid == engine.resolvedGlobalMasterUID,
+                        isGlobalMuted: device.isInput ? engine.isMicMuted : engine.isGlobalMuted,
+                        isBoostMode: engine.isBoostMode && !device.isInput,
+                        isEQMode: engine.isEQMode,
+                        onSelect: {
+                            if device.isInput {
+                                engine.selectInputDevice(device.uid)
+                            } else {
+                                engine.selectOutputDevice(device.uid)
+                            }
+                        },
+                        onSetVolume: { nextGain in
+                            engine.setDeviceVolume(device.uid, isInput: device.isInput, to: nextGain)
+                        },
+                        onSetGlobalMaster: {
+                            engine.setGlobalMaster(deviceUID: device.uid)
+                        },
+                        onToggleMute: {
+                            engine.toggleDeviceMute(device.uid, isInput: device.isInput)
+                        },
+                        onToggleEQ: {
+                            if let first = activeApps.first {
+                                engine.selectedEQAppID = engine.selectedEQAppID == first.id ? nil : first.id
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        return Group {
+            if needsDeviceScroll {
+                let cap: CGFloat = layout.isSplit ? 54 : 96
+                ScrollView(.vertical, showsIndicators: false) {
+                    deviceList
+                        .padding(.bottom, 12)
+                }
+                .frame(maxHeight: cap)
+                .modifier(BottomScrollFadeModifier(fadeHeight: 20))
+            } else {
+                deviceList
+            }
+        }
+    }
+
+    // MARK: 3. Apps Slider Section (2.5-Item Pure Fade on Shelf / Full Dynamic Growth in Expanded)
+
+    private var hasExpandedEQ: Bool {
+        engine.isEQMode && engine.selectedEQAppID != nil
+    }
+
+    private var appsNeedsScroll: Bool {
+        if capAppsAtTwoAndHalf {
+            return activeApps.count > 2
+        }
+        return activeApps.count > (hasExpandedEQ ? 3 : 5)
+    }
+
+    private var appsViewportHeight: CGFloat {
+        if capAppsAtTwoAndHalf {
+            // ~2.5 items: 2 full pills (72pt) + 2 gaps (14pt) + half of 3rd pill (18pt) = 104pt
+            let baseCap: CGFloat = layout.isSplit ? 88 : 104
+            return hasExpandedEQ ? baseCap + 186 : baseCap
+        }
+        // Expanded view grows up to 5 full apps (~210pt), or 3 apps + full 1:1 EQ card (~320pt), then scrolls smoothly
+        return hasExpandedEQ ? 320 : 210
+    }
+
+    private var appsSliderSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Apps Slider")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.55))
+                .padding(.leading, 4)
+
+            Group {
+                if activeApps.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.45))
+                        Text("No apps playing audio")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.55))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                } else if appsNeedsScroll {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        appRowsStack
+                            .padding(.bottom, 16)
+                    }
+                    .frame(minHeight: appsViewportHeight, maxHeight: appsViewportHeight)
+                    .modifier(BottomScrollFadeModifier(fadeHeight: 28))
+                } else {
+                    appRowsStack
+                }
+            }
+            .padding(7)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.white.opacity(0.06))
+            )
+        }
+    }
+
+    private var appRowsStack: some View {
+        VStack(spacing: 7) {
+            ForEach(activeApps) { app in
+                let isSelectedEQ = engine.isEQMode && engine.selectedEQAppID == app.id
+                VStack(spacing: 7) {
+                    AppVolumeSliderPill(
+                        app: app,
+                        indicator: engine.outputIndicator(for: app),
+                        outputDevices: engine.displayedDevices(for: .output, isPreview: isPreview),
+                        globalMasterName: engine.resolvedGlobalMasterName,
+                        isGlobalMuted: engine.isGlobalMuted,
+                        isBoostMode: engine.isBoostMode,
+                        isEQMode: engine.isEQMode,
+                        isSelectedForEQ: isSelectedEQ,
+                        onSetVolume: { nextGain in
+                            engine.setAppVolume(pid: app.id, gain: nextGain)
+                        },
+                        onRouteToDevice: { deviceUID in
+                            engine.setAppRoute(pid: app.id, deviceUID: deviceUID)
+                        },
+                        onToggleMute: {
+                            engine.toggleAppMute(pid: app.id)
+                        },
+                        onToggleEQ: {
+                            withAnimation(DroppyAnimation.state) {
+                                if engine.selectedEQAppID == app.id {
+                                    engine.selectedEQAppID = nil
+                                } else {
+                                    engine.isEQMode = true
+                                    engine.selectedEQAppID = app.id
+                                }
+                            }
+                        },
+                        onResetEQ: {
+                            engine.resetAppEQ(pid: app.id)
+                        }
+                    )
+
+                    if isSelectedEQ {
+                        InlineThreeBandEqualizerView(
+                            engine: engine,
+                            appID: app.id,
+                            eq: app.eq,
+                            isPreview: isPreview,
+                            onUpdateEQ: { nextEQ in
+                                engine.setAppEQ(pid: app.id, eq: nextEQ)
+                            },
+                            onReset: {
+                                engine.resetAppEQ(pid: app.id)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Clean Bottom Fade Mask (~2.5-Item Scroll Hint, No Blur)
+
+private struct BottomScrollFadeModifier: ViewModifier {
+    let fadeHeight: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .mask {
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black.opacity(0.45), location: 0.55),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: fadeHeight)
+                }
+            }
+    }
+}
+
+// MARK: - Output / Input Device Pill Slider
+
+private struct DeviceVolumeSliderPill: View {
+    let device: DropletAudioDevice
+    let isActive: Bool
+    let isGlobalMaster: Bool
+    let isGlobalMuted: Bool
+    let isBoostMode: Bool
+    let isEQMode: Bool
+    let onSelect: () -> Void
+    let onSetVolume: (Double) -> Void
+    let onSetGlobalMaster: () -> Void
+    let onToggleMute: () -> Void
+    let onToggleEQ: () -> Void
+    var onOpenExpanded: (() -> Void)? = nil
+
+    @State private var isDragging = false
+
+    private struct TransitionKey: Equatable {
+        let isBoostMode: Bool
+        let isEffectivelyMuted: Bool
+        let isActive: Bool
+        let isEQMode: Bool
+        let isBoostedOver100: Bool
+    }
+
+    private var isEffectivelyMuted: Bool {
+        device.isMuted || (isGlobalMuted && (isActive || isGlobalMaster))
+    }
+
+    private var sliderFraction: Double {
+        DropletBoostScaler.sliderPosition(forGain: isEffectivelyMuted ? 0 : device.volume, boostMode: isBoostMode)
+    }
+
+    private var isBoostedOver100: Bool {
+        isBoostMode && DropletBoostScaler.isBoosted(device.volume) && !isEffectivelyMuted
+    }
+
+    private var transitionKey: TransitionKey {
+        TransitionKey(
+            isBoostMode: isBoostMode,
+            isEffectivelyMuted: isEffectivelyMuted,
+            isActive: isActive,
+            isEQMode: isEQMode,
+            isBoostedOver100: isBoostedOver100
+        )
+    }
+
+    private var trackBackgroundColor: Color {
+        if isEffectivelyMuted {
+            return Color.white.opacity(0.08)
+        }
+        if isBoostedOver100 {
+            return AudioMixerPalette.boostDarkTrack
+        }
+        if isActive {
+            return Color.white.opacity(0.28)
+        }
+        return Color.white.opacity(0.11)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let totalWidth = max(geo.size.width, 1)
+            let fillWidth = totalWidth * sliderFraction
+            let midX = totalWidth * DropletBoostScaler.midpointPosition
+            let standardFillWidth = isBoostedOver100 ? midX : fillWidth
+            let boostedSegmentWidth = isBoostedOver100 ? max(0, fillWidth - midX) : 0
+
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(trackBackgroundColor)
+
+                Rectangle()
+                    .fill(isActive ? Color.white : Color.white.opacity(isBoostedOver100 ? 0.32 : 0.26))
+                    .frame(width: max(0, standardFillWidth))
+
+                Rectangle()
+                    .fill(AudioMixerPalette.boostAmberFill)
+                    .frame(width: boostedSegmentWidth)
+                    .offset(x: midX)
+                    .opacity(isBoostedOver100 ? 1 : 0)
+
+                // Crisp vertical white 100% reference midpoint line fades smoothly in/out on Boost & Mute transitions
+                Rectangle()
+                    .fill(Color.white)
+                    .frame(width: 1.5, height: geo.size.height)
+                    .offset(x: midX - 0.75)
+                    .opacity(isBoostMode && !isEQMode ? (isEffectivelyMuted ? 0.30 : 0.92) : 0)
+                    .allowsHitTesting(false)
+
+                // Split-contrast masked labels for crisp readability at any active slider position
+                if isActive {
+                    deviceRowForeground(isDarkInk: false)
+                        .overlay(alignment: .leading) {
+                            deviceRowForeground(isDarkInk: true)
+                                .mask(alignment: .leading) {
+                                    Rectangle()
+                                        .frame(width: max(0, standardFillWidth))
+                                }
+                                .allowsHitTesting(false)
+                        }
+                } else {
+                    deviceRowForeground(isDarkInk: false)
+                }
+            }
+            .animation(isDragging ? nil : DroppyAnimation.state, value: transitionKey)
+            .clipShape(Capsule(style: .continuous))
+            .contentShape(Capsule(style: .continuous))
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if abs(value.translation.width) > 3 {
+                            isDragging = true
+                            let rawRatio = min(max(value.location.x / totalWidth, 0), 1)
+                            let ratio = rawRatio < 0.015 ? 0 : rawRatio
+                            let nextGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
+                            onSetVolume(nextGain)
+                        }
+                    }
+                    .onEnded { value in
+                        if isDragging {
+                            isDragging = false
+                        } else if abs(value.translation.width) <= 3 {
+                            onSelect()
+                        }
+                    }
+            )
+        }
+        .frame(height: 36)
+        .dropletContextMenu(device.name) {
+            contextMenuItems
+        }
+    }
+
+    private func deviceRowForeground(isDarkInk: Bool) -> some View {
+        let fg: Color = isDarkInk
+            ? Color.black.opacity(0.90)
+            : Color.white.opacity(isEffectivelyMuted ? 0.56 : 0.94)
+        return HStack(spacing: 8) {
+            Image(systemName: isEffectivelyMuted ? (device.isInput ? "mic.slash.fill" : "speaker.slash.fill") : device.symbolName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(isEffectivelyMuted && !isDarkInk ? AudioMixerPalette.muteRed : fg)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 18)
+
+            Text(device.name)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(fg)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 8)
+
+            trailingAccessory(isDarkInk: isDarkInk)
+        }
+        .padding(.horizontal, 12)
+    }
+
+    @ViewBuilder
+    private func trailingAccessory(isDarkInk: Bool) -> some View {
+        if isEQMode {
+            Button(action: onToggleEQ) {
+                Image(systemName: "slider.vertical.3")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isDarkInk ? Color.black.opacity(0.85) : Color.white.opacity(0.90))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Circle().fill(isDarkInk ? Color.black.opacity(0.12) : Color.white.opacity(0.16))
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Open Equalizer")
+        } else if isActive {
+            HStack(spacing: 6) {
+                ZStack(alignment: .trailing) {
+                    if isEffectivelyMuted {
+                        Text("Muted")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(AudioMixerPalette.muteRed)
+                            .transition(DroppyTransition.element)
+                    } else if isBoostedOver100 {
+                        Text(DropletBoostScaler.percentageText(forGain: device.volume))
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(AudioMixerPalette.boostAmberText)
+                            .contentTransition(.numericText())
+                            .transition(DroppyTransition.element)
+                    }
+                }
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(isDarkInk ? Color.black.opacity(0.88) : Color.white.opacity(0.92))
+            }
+        } else {
+            Text(isEffectivelyMuted ? "0%" : DropletBoostScaler.percentageText(forGain: device.volume))
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(
+                    isEffectivelyMuted
+                        ? AudioMixerPalette.muteRed.opacity(0.85)
+                        : (isBoostedOver100 ? AudioMixerPalette.boostAmberText : Color.white.opacity(0.76))
+                )
+                .contentTransition(.numericText())
+        }
+    }
+
+    private var contextMenuItems: [DropletLiquidMenuItem] {
+        var items: [DropletLiquidMenuItem] = []
+        if !device.isInput {
+            items.append(
+                DropletLiquidMenuItem(
+                    title: "Set as Global Volume",
+                    systemImage: "globe",
+                    isSelected: isGlobalMaster,
+                    action: onSetGlobalMaster
+                )
+            )
+        }
+        items.append(
+            DropletLiquidMenuItem(
+                title: device.isInput ? "Set as Active Input" : "Set as Active Output",
+                systemImage: "checkmark.circle.fill",
+                isSelected: isActive,
+                action: onSelect
+            )
+        )
+        items.append(
+            DropletLiquidMenuItem(
+                title: device.isMuted ? "Unmute" : "Mute",
+                systemImage: device.isInput
+                    ? (device.isMuted ? "mic.fill" : "mic.slash.fill")
+                    : (device.isMuted ? "speaker.wave.2.fill" : "speaker.slash.fill"),
+                beginsGroup: true,
+                action: onToggleMute
+            )
+        )
+        if let onOpenExpanded {
+            items.append(
+                DropletLiquidMenuItem(
+                    title: "Open Expanded Mixer",
+                    systemImage: "slider.vertical.3",
+                    beginsGroup: true,
+                    action: onOpenExpanded
+                )
+            )
+        }
+        return items
+    }
+}
+
+// MARK: - Per-App Pill Slider
+
+private struct AppVolumeSliderPill: View {
+    let app: DropletAudioApp
+    let indicator: DropletAppOutputIndicator
+    let outputDevices: [DropletAudioDevice]
+    let globalMasterName: String
+    let isGlobalMuted: Bool
+    let isBoostMode: Bool
+    let isEQMode: Bool
+    let isSelectedForEQ: Bool
+    let onSetVolume: (Double) -> Void
+    let onRouteToDevice: (String?) -> Void
+    let onToggleMute: () -> Void
+    let onToggleEQ: () -> Void
+    let onResetEQ: () -> Void
+    var onOpenExpanded: (() -> Void)? = nil
+
+    @State private var isDragging = false
+
+    private struct TransitionKey: Equatable {
+        let isBoostMode: Bool
+        let isEffectivelyMuted: Bool
+        let isEQMode: Bool
+        let isSelectedForEQ: Bool
+        let isBoostedOver100: Bool
+    }
+
+    private var isEffectivelyMuted: Bool {
+        app.isMuted || isGlobalMuted
+    }
+
+    private var sliderFraction: Double {
+        DropletBoostScaler.sliderPosition(forGain: isEffectivelyMuted ? 0 : app.gain, boostMode: isBoostMode)
+    }
+
+    private var isBoostedOver100: Bool {
+        isBoostMode && DropletBoostScaler.isBoosted(app.gain) && !isEffectivelyMuted
+    }
+
+    private var transitionKey: TransitionKey {
+        TransitionKey(
+            isBoostMode: isBoostMode,
+            isEffectivelyMuted: isEffectivelyMuted,
+            isEQMode: isEQMode,
+            isSelectedForEQ: isSelectedForEQ,
+            isBoostedOver100: isBoostedOver100
+        )
+    }
+
+    private var trackBackgroundColor: Color {
+        if isEffectivelyMuted && !isSelectedForEQ {
+            return Color.white.opacity(0.08)
+        }
+        if isBoostedOver100 && !isSelectedForEQ {
+            return AudioMixerPalette.boostDarkTrack
+        }
+        return Color.white.opacity(0.11)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let totalWidth = max(geo.size.width, 1)
+            let fillWidth = totalWidth * sliderFraction
+            let midX = totalWidth * DropletBoostScaler.midpointPosition
+            let standardFillWidth = isSelectedForEQ
+                ? fillWidth
+                : (isBoostedOver100 ? midX : fillWidth)
+            let boostedSegmentWidth = (!isSelectedForEQ && isBoostedOver100) ? max(0, fillWidth - midX) : 0
+
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(trackBackgroundColor)
+
+                Rectangle()
+                    .fill(
+                        isSelectedForEQ
+                            ? AudioMixerPalette.eqBlue
+                            : Color.white.opacity(isBoostedOver100 ? 0.30 : 0.24)
+                    )
+                    .frame(width: max(0, standardFillWidth))
+
+                Rectangle()
+                    .fill(AudioMixerPalette.boostAmberFill)
+                    .frame(width: boostedSegmentWidth)
+                    .offset(x: midX)
+                    .opacity(!isSelectedForEQ && isBoostedOver100 ? 1 : 0)
+
+                // Crisp vertical white 100% reference line fades smoothly in/out on Boost & Mute transitions
+                Rectangle()
+                    .fill(Color.white)
+                    .frame(width: 1.5, height: geo.size.height)
+                    .offset(x: midX - 0.75)
+                    .opacity(isBoostMode && !isEQMode ? (isEffectivelyMuted ? 0.30 : 0.92) : 0)
+                    .allowsHitTesting(false)
+
+                HStack(spacing: 8) {
+                    Image(nsImage: app.icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 22, height: 22)
+                        .clipShape(Circle())
+                        .opacity(isEffectivelyMuted ? 0.55 : 1.0)
+
+                    Text(app.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(isEffectivelyMuted ? 0.55 : 0.96))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 6)
+
+                    trailingControls
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, 10)
+            }
+            .animation(isDragging ? nil : DroppyAnimation.state, value: transitionKey)
+            .clipShape(Capsule(style: .continuous))
+            .contentShape(Capsule(style: .continuous))
+            .gesture(
+                DragGesture(minimumDistance: 2)
+                    .onChanged { value in
+                        isDragging = true
+                        let rawRatio = min(max(value.location.x / totalWidth, 0), 1)
+                        let ratio = rawRatio < 0.015 ? 0 : rawRatio
+                        let nextGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
+                        onSetVolume(nextGain)
+                    }
+                    .onEnded { _ in
+                        isDragging = false
+                    }
+            )
+        }
+        .frame(height: 36)
+        .dropletContextMenu(app.name) {
+            appContextMenuItems
+        }
+    }
+
+    @ViewBuilder
+    private var trailingControls: some View {
+        if isEQMode {
+            Button(action: onToggleEQ) {
+                Image(systemName: "slider.vertical.3")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isSelectedForEQ ? .white : .white.opacity(0.88))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Circle().fill(isSelectedForEQ ? AudioMixerPalette.eqBlue : Color.white.opacity(0.16))
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Toggle \(app.name) Equalizer")
+        } else {
+            HStack(spacing: 6) {
+                DroppyKitLiquidMenuButton(
+                    title: "Route \(app.name)",
+                    attachment: .automatic,
+                    items: { routingMenuItems }
+                ) {
+                    Image(systemName: isEffectivelyMuted ? "speaker.slash.fill" : indicator.symbolName)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(
+                            isEffectivelyMuted
+                                ? AudioMixerPalette.muteRed.opacity(0.85)
+                                : (isBoostedOver100 ? AudioMixerPalette.boostAmberText.opacity(0.9) : Color.white.opacity(0.75))
+                        )
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .help("\(indicator.accessibilityLabel) — Click to change output")
+
+                Text(isEffectivelyMuted ? "0%" : DropletBoostScaler.percentageText(forGain: app.gain))
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(
+                        isEffectivelyMuted
+                            ? AudioMixerPalette.muteRed.opacity(0.85)
+                            : (isBoostedOver100 ? AudioMixerPalette.boostAmberText : Color.white.opacity(0.78))
+                    )
+                    .contentTransition(.numericText())
+                    .frame(minWidth: 34, alignment: .trailing)
+            }
+        }
+    }
+
+    private var routingMenuItems: [DropletLiquidMenuItem] {
+        var items: [DropletLiquidMenuItem] = [
+            DropletLiquidMenuItem(
+                title: "Global Master (\(globalMasterName))",
+                systemImage: "globe",
+                isSelected: app.routedDeviceUID == nil,
+                action: { onRouteToDevice(nil) }
+            )
+        ]
+        for (idx, device) in outputDevices.enumerated() {
+            items.append(
+                DropletLiquidMenuItem(
+                    title: device.name,
+                    systemImage: device.symbolName,
+                    isSelected: app.routedDeviceUID == device.uid,
+                    beginsGroup: idx == 0,
+                    action: { onRouteToDevice(device.uid) }
+                )
+            )
+        }
+        return items
+    }
+
+    private var appContextMenuItems: [DropletLiquidMenuItem] {
+        var items = routingMenuItems
+        items.append(
+            DropletLiquidMenuItem(
+                title: app.isMuted ? "Unmute \(app.name)" : "Mute \(app.name)",
+                systemImage: app.isMuted ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                beginsGroup: true,
+                action: onToggleMute
+            )
+        )
+        items.append(
+            DropletLiquidMenuItem(
+                title: "Open Equalizer",
+                systemImage: "slider.vertical.3",
+                action: onToggleEQ
+            )
+        )
+        items.append(
+            DropletLiquidMenuItem(
+                title: "Reset EQ to Flat",
+                systemImage: "arrow.counterclockwise",
+                action: onResetEQ
+            )
+        )
+        if let onOpenExpanded {
+            items.append(
+                DropletLiquidMenuItem(
+                    title: "Open Expanded Mixer",
+                    systemImage: "rectangle.expand.vertical",
+                    beginsGroup: true,
+                    action: onOpenExpanded
+                )
+            )
+        }
+        return items
+    }
+}
+
+// MARK: - Native Apple AirPods 3-Band Equalizer View (1:1 Holy Reference Spec)
+
+private struct InlineThreeBandEqualizerView: View {
+    let engine: DropletAudioEngine
+    let appID: pid_t
+    let eq: DropletThreeBandEQ
+    let isPreview: Bool
+    let onUpdateEQ: (DropletThreeBandEQ) -> Void
+    let onReset: () -> Void
+
+    private enum Band: Int, CaseIterable {
+        case low = 0
+        case mid = 1
+        case high = 2
+
+        var title: String {
+            switch self {
+            case .low: return "LOW"
+            case .mid: return "MID"
+            case .high: return "HIGH"
+            }
+        }
+
+        var normalizedX: CGFloat {
+            switch self {
+            case .low: return 0.20
+            case .mid: return 0.50
+            case .high: return 0.80
+            }
+        }
+    }
+
+    @State private var activeBand: Band?
+    @State private var hoveredBand: Band?
+    @State private var isResetHovered = false
+
+    private let plotHorizontalInset: CGFloat = 12
+    private let verticalInset: CGFloat = 18
+
+    private func gain(for band: Band) -> Double {
+        switch band {
+        case .low: return eq.lowDB
+        case .mid: return eq.midDB
+        case .high: return eq.highDB
+        }
+    }
+
+    private func setGain(_ db: Double, for band: Band) {
+        var next = eq
+        next.isEnabled = true
+        let clamped = DropletThreeBandEQ.clamp(db)
+        switch band {
+        case .low: next.lowDB = clamped
+        case .mid: next.midDB = clamped
+        case .high: next.highDB = clamped
+        }
+        onUpdateEQ(next)
+    }
+
+    private func yPosition(forDB db: Double, in height: CGFloat) -> CGFloat {
+        let usable = max(height - verticalInset * 2, 1)
+        let normalized = (DropletThreeBandEQ.maxDB - db) / (DropletThreeBandEQ.maxDB - DropletThreeBandEQ.minDB)
+        return verticalInset + CGFloat(normalized) * usable
+    }
+
+    private func db(forY y: CGFloat, in height: CGFloat) -> Double {
+        let usable = max(height - verticalInset * 2, 1)
+        let normalized = min(max((y - verticalInset) / usable, 0), 1)
+        return DropletThreeBandEQ.maxDB - Double(normalized) * (DropletThreeBandEQ.maxDB - DropletThreeBandEQ.minDB)
+    }
+
+    /// Samples the exact 5-stop vertical gradient from the PDF reference:
+    /// 0.00 (#FDB34C) -> 0.25 (#EAFF64) -> 0.50 (#27F999) -> 0.75 (#6AF9FF) -> 1.00 (#00B2FF).
+    private func dotColor(forDB db: Double) -> Color {
+        let t = min(max((DropletThreeBandEQ.maxDB - db) / (DropletThreeBandEQ.maxDB - DropletThreeBandEQ.minDB), 0), 1)
+        let stops: [(Double, Double, Double)] = [
+            (253.0 / 255.0, 179.0 / 255.0,  76.0 / 255.0), // #FDB34C Highest
+            (234.0 / 255.0, 255.0 / 255.0, 100.0 / 255.0), // #EAFF64 Upper-mid
+            ( 39.0 / 255.0, 249.0 / 255.0, 153.0 / 255.0), // #27F999 Middle (0 dB)
+            (106.0 / 255.0, 249.0 / 255.0, 255.0 / 255.0), // #6AF9FF Lower-mid
+            (  0.0 / 255.0, 178.0 / 255.0, 255.0 / 255.0)  // #00B2FF Lowest
+        ]
+        let scaled = t * Double(stops.count - 1)
+        let idx = min(Int(floor(scaled)), stops.count - 2)
+        let frac = scaled - Double(idx)
+        let a = stops[idx]
+        let b = stops[idx + 1]
+        return Color(
+            red: a.0 + (b.0 - a.0) * frac,
+            green: a.1 + (b.1 - a.1) * frac,
+            blue: a.2 + (b.2 - a.2) * frac
+        )
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                // Main EQ graph + live 60fps vDSP FFT waveform + Apple Liquid Glass handles
+                GeometryReader { geo in
+                    let width = max(geo.size.width, 1)
+                    let height = max(geo.size.height, 1)
+
+                    ZStack {
+                        // Drives live FFT waveform at 60fps strictly while mounted (zero objectWillChange churn!)
+                        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPreview)) { _ in
+                            let liveSpectrum = engine.liveSpectrumValues(for: appID, isPreview: isPreview)
+                            Canvas { ctx, size in
+                                drawEQGraph(in: &ctx, size: size, spectrum: liveSpectrum)
+                            }
+                        }
+
+                        // Three 1:1 Apple AirPods EQ handles (solid colored dot resting -> Liquid Glass orb when pressed)
+                        ForEach(Band.allCases, id: \.self) { band in
+                            let bandDB = gain(for: band)
+                            let handleX = band.normalizedX * width
+                            let handleY = yPosition(forDB: bandDB, in: height)
+                            let isPressed = activeBand == band
+                            let isHovered = hoveredBand == band
+                            let color = dotColor(forDB: bandDB)
+
+                            EQBandHandleThumb(
+                                color: color,
+                                isPressed: isPressed,
+                                isHovered: isHovered
+                            )
+                            .frame(width: 34, height: 34) // generous hit target without visual halo
+                            .contentShape(Circle())
+                            .position(x: handleX, y: handleY)
+                            .onHover { hovering in
+                                hoveredBand = hovering ? band : (hoveredBand == band ? nil : hoveredBand)
+                            }
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        if activeBand != band {
+                                            activeBand = band
+                                        }
+                                        let nextDB = db(forY: value.location.y, in: height)
+                                        setGain(nextDB, for: band)
+                                    }
+                                    .onEnded { _ in
+                                        activeBand = nil
+                                    }
+                            )
+                            .onTapGesture(count: 2) {
+                                withAnimation(DroppyAnimation.state) {
+                                    setGain(0, for: band)
+                                }
+                            }
+                            .help("\(band.title): \(formattedDB(bandDB)) (double-click to reset)")
+                        }
+                    }
+                }
+                .aspectRatio(2.02, contentMode: .fit)
+                .padding(.top, 10)
+
+                // Band Labels centered dead-under their respective vertical dashed lines
+                GeometryReader { geo in
+                    let width = max(geo.size.width, 1)
+                    ZStack {
+                        ForEach(Band.allCases, id: \.self) { band in
+                            Text(band.title)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .tracking(0.6)
+                                .foregroundStyle(AudioMixerPalette.eqMutedLabel)
+                                .position(x: band.normalizedX * width, y: geo.size.height * 0.5)
+                        }
+                    }
+                }
+                .frame(height: 18)
+                .padding(.bottom, 10)
+            }
+
+            // Overlaid top controls: drag-only dB badge (top-left) + circular icon Reset button (top-right, matching PDF 1:1)
+            HStack(spacing: 6) {
+                if let activeBand {
+                    Text("\(activeBand.title)  \(formattedDB(gain(for: activeBand)))")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.82))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.10))
+                        )
+                        .transition(.opacity)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    withAnimation(DroppyAnimation.state) {
+                        onReset()
+                    }
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(
+                            eq.isFlat
+                                ? Color.white.opacity(0.45)
+                                : (isResetHovered ? Color.white : Color.white.opacity(0.84))
+                        )
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(isResetHovered && !eq.isFlat ? 0.18 : 0.11))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(eq.isFlat)
+                .onHover { isResetHovered = $0 }
+                .help("Reset LOW, MID, and HIGH bands to 0 dB")
+                .accessibilityLabel("Reset Equalizer")
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .animation(.easeOut(duration: 0.14), value: activeBand != nil)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(AudioMixerPalette.eqCardCharcoal)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onAppear {
+            if !isPreview {
+                engine.ensureSpectrumTap(for: appID)
+            }
+        }
+        .dropletContextMenu("Equalizer") {
+            [
+                DropletLiquidMenuItem(
+                    title: "Reset EQ to Flat",
+                    systemImage: "arrow.counterclockwise",
+                    action: onReset
+                )
+            ]
+        }
+    }
+
+    private func drawEQGraph(in ctx: inout GraphicsContext, size: CGSize, spectrum: [Double]) {
+        let w = size.width
+        let h = size.height
+        let midY = h * 0.5
+        let plotLeft = plotHorizontalInset
+        let plotRight = max(w - plotHorizontalInset, plotLeft + 1)
+
+        let lowX = Band.low.normalizedX * w
+        let midX = Band.mid.normalizedX * w
+        let highX = Band.high.normalizedX * w
+
+        let pLow = CGPoint(x: lowX, y: yPosition(forDB: eq.lowDB, in: h))
+        let pMid = CGPoint(x: midX, y: yPosition(forDB: eq.midDB, in: h))
+        let pHigh = CGPoint(x: highX, y: yPosition(forDB: eq.highDB, in: h))
+
+        // 1. Subtle Vertical MID Zone Glow Band (matches "Background (without EQ & Waveform)" 1:1)
+        let zoneLeft = (lowX + midX) * 0.5
+        let zoneRight = (midX + highX) * 0.5
+        let zoneRect = CGRect(x: zoneLeft, y: 0, width: zoneRight - zoneLeft, height: h)
+        ctx.fill(
+            Path(zoneRect),
+            with: .linearGradient(
+                Gradient(stops: [
+                    .init(color: .white.opacity(0.00), location: 0.00),
+                    .init(color: .white.opacity(0.05), location: 0.18),
+                    .init(color: .white.opacity(0.13), location: 0.50),
+                    .init(color: .white.opacity(0.05), location: 0.82),
+                    .init(color: .white.opacity(0.00), location: 1.00)
+                ]),
+                startPoint: CGPoint(x: midX, y: 0),
+                endPoint: CGPoint(x: midX, y: h)
+            )
+        )
+
+        // 2. Three Vertical Dashed Guide Lines aligned dead-center on LOW / MID / HIGH
+        let dashStyle = StrokeStyle(lineWidth: 1, lineCap: .butt, dash: [2.5, 3.5])
+        let dashGradient = Gradient(stops: [
+            .init(color: .white.opacity(0.00), location: 0.00),
+            .init(color: .white.opacity(0.22), location: 0.12),
+            .init(color: .white.opacity(0.22), location: 0.88),
+            .init(color: .white.opacity(0.00), location: 1.00)
+        ])
+        for xPos in [lowX, midX, highX] {
+            var dashed = Path()
+            dashed.move(to: CGPoint(x: xPos, y: 2))
+            dashed.addLine(to: CGPoint(x: xPos, y: h - 2))
+            ctx.stroke(
+                dashed,
+                with: .linearGradient(
+                    dashGradient,
+                    startPoint: CGPoint(x: xPos, y: 2),
+                    endPoint: CGPoint(x: xPos, y: h - 2)
+                ),
+                style: dashStyle
+            )
+        }
+
+        // 3. Live 52-Bar Mirrored Multicolor Spectrum (exact 9-stop symmetric PDF gradient)
+        // Keeps the live waveform at the exact same ~242.5pt visual width even as the expanded droplet narrows.
+        let barCount = DropletThreeBandEQ.spectrumBarCount
+        let plotWidth = max(plotRight - plotLeft, 1)
+        let targetBarWidth: CGFloat = 2.8
+        let targetGap: CGFloat = 1.9
+        let targetSpan = targetBarWidth * CGFloat(barCount) + targetGap * CGFloat(barCount - 1)
+        let scale = plotWidth < targetSpan ? (plotWidth / targetSpan) : 1.0
+        let barWidth = targetBarWidth * scale
+        let gap = targetGap * scale
+        let totalBarsWidth = barWidth * CGFloat(barCount) + gap * CGFloat(barCount - 1)
+        let startX = (w - totalBarsWidth) * 0.5
+        let maxBarSpan = max(h - 10, 1)
+        let gradTopY = midY - maxBarSpan * 0.5
+        let gradBottomY = midY + maxBarSpan * 0.5
+
+        let waveformGradient = Gradient(stops: [
+            .init(color: AudioMixerPalette.eqOrange, location: 0.000),  // #FDB34C
+            .init(color: AudioMixerPalette.eqYellow, location: 0.125),  // #EAFF64
+            .init(color: AudioMixerPalette.eqMint,   location: 0.250),  // #27F999
+            .init(color: AudioMixerPalette.eqCyan,   location: 0.375),  // #6AF9FF
+            .init(color: AudioMixerPalette.eqBlueLow, location: 0.500), // #00B2FF (center)
+            .init(color: AudioMixerPalette.eqCyan,   location: 0.625),  // #6AF9FF
+            .init(color: AudioMixerPalette.eqMint,   location: 0.750),  // #27F999
+            .init(color: AudioMixerPalette.eqYellow, location: 0.875),  // #EAFF64
+            .init(color: AudioMixerPalette.eqOrange, location: 1.000)   // #FDB34C
+        ])
+
+        for i in 0..<barCount {
+            let energy = i < spectrum.count ? spectrum[i] : 0.0
+            // Clean silent state matches "Without Audio Waveform" 1:1 (no centerline clutter when silent)
+            guard energy > 0.014 else { continue }
+            let clamped = min(max(energy, 0.0), 1.0)
+            let barHeight = max(barWidth * 1.4, CGFloat(clamped) * maxBarSpan)
+            let x = startX + CGFloat(i) * (barWidth + gap)
+            let rect = CGRect(
+                x: x,
+                y: midY - barHeight * 0.5,
+                width: barWidth,
+                height: barHeight
+            )
+            let barPath = Path(roundedRect: rect, cornerRadius: barWidth * 0.5)
+            ctx.fill(
+                barPath,
+                with: .linearGradient(
+                    waveformGradient,
+                    startPoint: CGPoint(x: rect.midX, y: gradTopY),
+                    endPoint: CGPoint(x: rect.midX, y: gradBottomY)
+                )
+            )
+        }
+
+        // 4. Exact-Intersection EQ Curve (Flat Inset Left/Right Shelves + Horizontal-Tangent Cubics)
+        var curvePath = Path()
+        curvePath.move(to: CGPoint(x: plotLeft, y: pLow.y))
+        curvePath.addLine(to: pLow)
+
+        let midLM = (pLow.x + pMid.x) * 0.5
+        curvePath.addCurve(
+            to: pMid,
+            control1: CGPoint(x: midLM, y: pLow.y),
+            control2: CGPoint(x: midLM, y: pMid.y)
+        )
+
+        let midMH = (pMid.x + pHigh.x) * 0.5
+        curvePath.addCurve(
+            to: pHigh,
+            control1: CGPoint(x: midMH, y: pMid.y),
+            control2: CGPoint(x: midMH, y: pHigh.y)
+        )
+
+        curvePath.addLine(to: CGPoint(x: plotRight, y: pHigh.y))
+
+        // Crisp #111111 cutout backing underneath the colored curve so it separates cleanly from dense bars
+        ctx.stroke(
+            curvePath,
+            with: .color(AudioMixerPalette.eqCardCharcoal.opacity(0.92)),
+            style: StrokeStyle(lineWidth: 6.0, lineCap: .round, lineJoin: .round)
+        )
+
+        // Exact 5-stop PDF height-mapped curve gradient
+        let curveGradient = Gradient(stops: [
+            .init(color: AudioMixerPalette.eqOrange,  location: 0.00), // #FDB34C
+            .init(color: AudioMixerPalette.eqYellow,  location: 0.25), // #EAFF64
+            .init(color: AudioMixerPalette.eqMint,    location: 0.50), // #27F999
+            .init(color: AudioMixerPalette.eqCyan,    location: 0.75), // #6AF9FF
+            .init(color: AudioMixerPalette.eqBlueLow, location: 1.00)  // #00B2FF
+        ])
+        ctx.stroke(
+            curvePath,
+            with: .linearGradient(
+                curveGradient,
+                startPoint: CGPoint(x: 0, y: verticalInset),
+                endPoint: CGPoint(x: 0, y: h - verticalInset)
+            ),
+            style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
+        )
+    }
+
+    private func formattedDB(_ db: Double) -> String {
+        let rounded = (db * 2).rounded() / 2
+        if abs(rounded) < 0.05 { return "0.0 dB" }
+        return rounded > 0 ? String(format: "+%.1f dB", rounded) : String(format: "%.1f dB", rounded)
+    }
+}
+
+/// 1:1 Apple AirPods EQ slider handle:
+/// - Resting ("Slider not pressed"): crisp 13pt solid dot matching the curve height color with #111111 cutout border
+/// - Pressed ("When the slider is pressed it turns to a liquid glass slider"): morphs into Apple's actual
+///   native macOS 26/27 Liquid Glass optical lens (`NSGlassEffectView`, `.clear` style) that refracts the live
+///   waveform and EQ curve underneath in real time.
+private struct EQBandHandleThumb: View {
+    let color: Color
+    let isPressed: Bool
+    let isHovered: Bool
+
+    var body: some View {
+        ZStack {
+            // Resting solid colored dot
+            Circle()
+                .fill(color)
+                .frame(width: 13, height: 13)
+                .overlay(
+                    Circle()
+                        .stroke(AudioMixerPalette.eqCardCharcoal, lineWidth: 2.2)
+                )
+                .scaleEffect(isPressed ? 0.72 : (isHovered ? 1.12 : 1.0))
+                .opacity(isPressed ? 0.0 : 1.0)
+
+            // Actual native macOS 26/27 Liquid Glass slider thumb (only mounted while pressed so idle cost is zero)
+            if isPressed {
+                NativeLiquidGlassCircleView()
+                    .frame(width: 26, height: 26)
+                    .transition(.scale(scale: 0.52).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.22, dampingFraction: 0.74), value: isPressed)
+        .animation(.easeOut(duration: 0.14), value: isHovered)
+    }
+}
+
+/// Native Apple Liquid Glass circle backed by AppKit's `NSGlassEffectView` (`.clear` optical refraction)
+/// on macOS 26+ with `.ultraThinMaterial` fallback on macOS 14–15.
+private struct NativeLiquidGlassCircleView: View {
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            NativeGlassCircleRepresentable()
+                .allowsHitTesting(false)
+        } else {
+            Circle()
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.white.opacity(0.38), lineWidth: 0.75)
+                )
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+@available(macOS 26.0, *)
+private struct NativeGlassCircleRepresentable: NSViewRepresentable {
+    func makeNSView(context: Context) -> PassiveCircularGlassView {
+        let view = PassiveCircularGlassView()
+        view.style = .clear
+        view.tintColor = nil
+        view.cornerRadius = 13
+        if #available(macOS 27.0, *) {
+            view.effectIsInteractive = true
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: PassiveCircularGlassView, context: Context) {
+        nsView.style = .clear
+        nsView.tintColor = nil
+        let radius = min(nsView.bounds.width, nsView.bounds.height) * 0.5
+        if radius > 0 {
+            nsView.cornerRadius = radius
+        }
+    }
+}
+
+@available(macOS 26.0, *)
+private final class PassiveCircularGlassView: NSGlassEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        let radius = min(bounds.width, bounds.height) * 0.5
+        if radius > 0 {
+            cornerRadius = radius
+        }
+    }
+}
+
+// MARK: - Palette
+
+private enum AudioMixerPalette {
+    static let boostAmber = Color(red: 0.96, green: 0.58, blue: 0.06)
+    static let boostAmberFill = Color(red: 0.84, green: 0.46, blue: 0.07)
+    static let boostAmberText = Color(red: 1.0, green: 0.68, blue: 0.18)
+    static let boostDarkTrack = Color(red: 0.26, green: 0.16, blue: 0.04)
+    static let muteRed = Color(red: 1.0, green: 0.34, blue: 0.34)
+    static let eqBlue = Color(red: 0.05, green: 0.48, blue: 1.0)
+
+    // Exact 1:1 Holy Reference PDF palette
+    static let eqCardCharcoal = Color(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0) // #111111
+    static let eqOrange  = Color(red: 253.0 / 255.0, green: 179.0 / 255.0, blue:  76.0 / 255.0)  // #FDB34C
+    static let eqYellow  = Color(red: 234.0 / 255.0, green: 255.0 / 255.0, blue: 100.0 / 255.0)  // #EAFF64
+    static let eqMint    = Color(red:  39.0 / 255.0, green: 249.0 / 255.0, blue: 153.0 / 255.0)  // #27F999
+    static let eqCyan    = Color(red: 106.0 / 255.0, green: 249.0 / 255.0, blue: 255.0 / 255.0)  // #6AF9FF
+    static let eqBlueLow = Color(red:   0.0 / 255.0, green: 178.0 / 255.0, blue: 255.0 / 255.0)  // #00B2FF
+    static let eqMutedLabel = Color.white.opacity(0.38)
+}

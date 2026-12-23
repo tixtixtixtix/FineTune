@@ -97,7 +97,7 @@ struct MenuBarPopupView: View {
     /// rows via the environment. First responder stays on the nav anchor throughout.
     @State private var textEntry = PopupTextEntryCoordinator()
 
-    @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     // MARK: - Resolved Dimensions
 
@@ -324,8 +324,7 @@ struct MenuBarPopupView: View {
     private func openSettingsWindow() {
         exitEditModeSaving()
         NSApp.keyWindow?.resignKey()
-        NSApp.activate(ignoringOtherApps: true)
-        openSettings()
+        SettingsWindowCoordinator.shared.openSettings(using: openWindow)
     }
 
     // MARK: - Main Content

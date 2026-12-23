@@ -57,25 +57,46 @@ struct FineTuneApp: App {
     /// default-device volume/mute. The coordinator keeps it in sync afterwards.
     private let launchIconImage: NSImage
 
+    @Environment(\.openWindow) private var openWindow
+
     var body: some Scene {
-        // Declared before FluidMenuBarExtra so this Settings scene wins over
-        // FluidMenuBarExtra's `Settings {}` placeholder. Both ⌘, and the
-        // gear button route here via openSettings().
-        Settings {
-            SettingsRootView(
-                settings: audioEngine.settingsManager,
-                audioEngine: audioEngine,
-                deviceVolumeMonitor: audioEngine.deviceVolumeMonitor as! DeviceVolumeMonitor,
-                accessibility: accessibility,
-                mediaKeyStatus: mediaKeyStatus,
-                mediaKeyMonitor: mediaKeyMonitor,
-                shortcutsRegistry: shortcutsRegistry,
-                updateManager: updateManager
-            )
-        }
+        settingsWindowScene
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") {
+                        SettingsWindowCoordinator.shared.openSettings(using: openWindow)
+                    }
+                    .keyboardShortcut(",", modifiers: .command)
+                }
+            }
+
         FluidMenuBarExtra("FineTune", image: launchIconImage, isInserted: $showMenuBarExtra) {
             menuBarContent
         }
+    }
+
+    private var settingsWindowScene: some Scene {
+        Window("Audio Control Settings", id: SettingsWindowCoordinator.windowID) {
+            settingsRootContent
+        }
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .defaultSize(width: 720, height: 580)
+        .windowResizability(.contentMinSize)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+    }
+
+    private var settingsRootContent: some View {
+        SettingsRootView(
+            settings: audioEngine.settingsManager,
+            audioEngine: audioEngine,
+            deviceVolumeMonitor: audioEngine.deviceVolumeMonitor as? DeviceVolumeMonitor,
+            accessibility: accessibility,
+            mediaKeyStatus: mediaKeyStatus,
+            mediaKeyMonitor: mediaKeyMonitor,
+            shortcutsRegistry: shortcutsRegistry,
+            updateManager: updateManager
+        )
     }
 
     @ViewBuilder

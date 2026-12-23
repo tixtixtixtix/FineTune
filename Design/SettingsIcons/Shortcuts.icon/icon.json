@@ -1,0 +1,66 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.13500,0.14000,0.16000,1.00000",
+      "srgb:0.04000,0.04200,0.05200,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "name": "CommandGlyph",
+      "layers": [
+        {
+          "name": "CommandGlyph",
+          "image-name": "command-glyph.svg",
+          "glass": true,
+          "specular": true,
+          "fill": {
+            "linear-gradient": [
+              "srgb:0.35294,0.94902,0.87843,1.00000",
+              "srgb:0.05490,0.65882,0.72157,1.00000"
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.45
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.34
+      }
+    },
+    {
+      "name": "KeycapBase",
+      "layers": [
+        {
+          "name": "KeycapBase",
+          "image-name": "keycap-base.svg",
+          "glass": true,
+          "specular": true,
+          "fill": {
+            "linear-gradient": [
+              "srgb:0.16863,0.21569,0.27451,1.00000",
+              "srgb:0.08627,0.11765,0.16078,1.00000"
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.45
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.46
+      }
+    }
+  ],
+  "supported-platforms": {
+    "circles": [
+      "watchOS"
+    ],
+    "squares": "shared"
+  }
+}

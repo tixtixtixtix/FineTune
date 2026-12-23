@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <g fill="none" stroke="#FFFFFF" stroke-width="68" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 380,380 V 644 M 644,380 V 644 M 380,380 H 644 M 380,644 H 644"/>
+    <path d="M 380,380 V 286 A 76,76 0 1,0 304,380 H 380"/>
+    <path d="M 644,380 V 286 A 76,76 0 1,1 720,380 H 644"/>
+    <path d="M 380,644 V 738 A 76,76 0 1,1 304,644 H 380"/>
+    <path d="M 644,644 V 738 A 76,76 0 1,0 720,644 H 644"/>
+  </g>
+</svg>

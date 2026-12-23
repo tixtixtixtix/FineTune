@@ -1,0 +1,57 @@
+{
+  "id": "advanced-audio-control",
+  "name": "Advanced Audio Control",
+  "version": "1.0.0",
+  "summary": "Per-app routing, 200% boost, 3-band EQ & device priority",
+  "description": "Advanced Audio Control brings per-application volume sliders, output routing, 200% soft-limited boost mode, and an inline 3-band equalizer right into your notch.\n\nPowered by a CoreAudio process tap engine forked from FineTune, enhanced with automatic Preferred Devices output and input prioritization in Settings.",
+  "category": "Media",
+  "kit": {
+    "abi": 1,
+    "minAPI": "1.30.0"
+  },
+  "minAppVersion": "15.3.0",
+  "minMacOS": "14.0",
+  "capabilities": [
+    "shelf-read",
+    "shelf-write",
+    "expanded-surface",
+    "global-shortcuts",
+    "hud"
+  ],
+  "capabilityReasons": {
+    "shelf-read": "Reads shelf state so live audio spectrum updates pause while the notch is closed.",
+    "shelf-write": "Updates widget height dynamically as apps start or stop playing audio.",
+    "expanded-surface": "Opens the full Advanced Audio Control mixer that grows dynamically with all active apps and inline 3-band EQ.",
+    "global-shortcuts": "Registers global shortcuts to open Advanced Audio Control, toggle Global Mute, and toggle 200% Boost Mode.",
+    "hud": "Shows brief feedback when switching Boost Mode or Global Master output."
+  },
+  "surfaces": [
+    "shelf-widget",
+    "expanded-surface",
+    "settings-pane"
+  ],
+  "icon": "AdvancedAudioControl.icon",
+  "creator": {
+    "name": "Dani",
+    "kind": "community",
+    "url": "https://github.com/ronitsingh10/FineTune",
+    "avatar": "Creator.png",
+    "gitlab": "dani"
+  },
+  "source": {
+    "repository": "https://github.com/ronitsingh10/FineTune",
+    "license": "MIT"
+  },
+  "screenshots": [],
+  "keywords": [
+    "audio",
+    "volume",
+    "mixer",
+    "equalizer",
+    "eq",
+    "boost",
+    "routing",
+    "preferred-devices",
+    "finetune"
+  ]
+}

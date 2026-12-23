@@ -134,15 +134,101 @@ final class AudioEngine {
         return sorted
     }
 
-    /// Registers any output devices not yet in the priority list.
-    /// Call this when devices change (not from computed properties).
+    /// Registers any output/input devices not yet in the priority list and caches their display names
+    /// so offline entries remain legible in Settings -> Preferred devices.
     func registerNewDevicesInPriority() {
         for device in outputDevices {
+            settingsManager.rememberOutputDevice(uid: device.uid, name: device.name)
             settingsManager.ensureDeviceInPriority(device.uid)
         }
         for device in inputDevices {
+            settingsManager.rememberInputDevice(uid: device.uid, name: device.name)
             settingsManager.ensureInputDeviceInPriority(device.uid)
         }
+    }
+
+    /// Preferred output device entries (connected + offline "Not connected") for the Settings GUI.
+    var preferredOutputEntries: [PreferredDeviceEntry] {
+        PreferredDeviceResolver.buildEntries(
+            priorityOrder: settingsManager.devicePriorityOrder,
+            connectedDevices: outputDevices,
+            rememberedNames: settingsManager.knownOutputDeviceNames,
+            defaultDeviceUID: deviceVolumeMonitor.defaultDeviceUID,
+            uid: { $0.uid },
+            name: { $0.name }
+        )
+    }
+
+    /// Preferred input device entries (connected + offline "Not connected") for the Settings GUI.
+    var preferredInputEntries: [PreferredDeviceEntry] {
+        PreferredDeviceResolver.buildEntries(
+            priorityOrder: settingsManager.inputDevicePriorityOrder,
+            connectedDevices: inputDevices,
+            rememberedNames: settingsManager.knownInputDeviceNames,
+            defaultDeviceUID: deviceVolumeMonitor.defaultInputDeviceUID,
+            uid: { $0.uid },
+            name: { $0.name }
+        )
+    }
+
+    /// Immediately evaluates preferred output priority when automatic switching is enabled.
+    func applyPreferredOutputPriorityNow() {
+        guard settingsManager.appSettings.autoSwitchPreferredDevices else { return }
+        reEvaluateOutputDefault()
+    }
+
+    /// Immediately evaluates preferred input priority when automatic switching is enabled.
+    func applyPreferredInputPriorityNow() {
+        guard settingsManager.appSettings.autoSwitchPreferredDevices else { return }
+        if let targetUID = reEvaluateInputDefault() {
+            if settingsManager.appSettings.lockInputDevice {
+                settingsManager.setLockedInputDeviceUID(targetUID)
+            }
+        }
+    }
+
+    /// Designates an output device as the Global Master ("Set as Global Volume"), updating
+    /// the system default output and routing all apps that follow Global Settings to it.
+    @discardableResult
+    func setGlobalMasterDevice(_ deviceID: AudioDeviceID) -> Bool {
+        guard let device = outputDevices.first(where: { $0.id == deviceID }) else { return false }
+        settingsManager.setGlobalMasterDeviceUID(device.uid)
+        return setDefaultOutputDevice(deviceID)
+    }
+
+    /// Continuous gain (`0.0...2.0`) for an app, honoring Boost Mode extended range without
+    /// breaking discrete `BoostLevel` storage.
+    func continuousGain(for app: AudioApp) -> Float {
+        if let stored = settingsManager.getContinuousBoostGain(for: app.persistenceIdentifier) {
+            return stored
+        }
+        return min(volumeState.getVolume(for: app.id) * volumeState.getBoost(for: app.id).rawValue, 2.0)
+    }
+
+    /// Sets a continuous per-app gain (`0.0...2.0`), passing boosted gain through `SoftLimiter`.
+    func setContinuousGain(for app: AudioApp, to gain: Float) {
+        let clamped = gain.isFinite ? min(max(gain, 0), 2.0) : 1.0
+        settingsManager.setContinuousBoostGain(for: app.persistenceIdentifier, to: clamped)
+        volumeState.setVolume(for: app.id, to: min(clamped, 1.0), identifier: app.persistenceIdentifier)
+        volumeState.setBoost(for: app.id, to: clamped > 1.0 ? .x2 : .x1, identifier: app.persistenceIdentifier)
+        if let deviceUID = appDeviceRouting[app.id] {
+            ensureTapExists(for: app, deviceUID: deviceUID)
+        }
+        if let tap = taps[app.id] {
+            tap.volume = effectiveVolume(for: app.id, deviceUIDs: tap.currentDeviceUIDs)
+        }
+    }
+
+    /// Reads an app's 3-band EQ representation from its 10-band EQ settings.
+    func threeBandEQ(for app: AudioApp) -> ThreeBandEQSettings {
+        ThreeBandEQSettings.fromTenBandEQ(getEQSettings(for: app))
+    }
+
+    /// Applies 3-band EQ (LOW / MID / HIGH) to an app's real-time biquad EQ processor.
+    func setThreeBandEQ(_ threeBand: ThreeBandEQSettings, for app: AudioApp) {
+        let eq = threeBand.toTenBandEQ()
+        settingsManager.setEQSettings(eq, for: app.persistenceIdentifier)
+        taps[app.id]?.updateEQSettings(eq)
     }
 
     /// Returns the highest-priority device that is both connected and alive.
@@ -637,6 +723,7 @@ final class AudioEngine {
     }
 
     func setVolume(for app: AudioApp, to volume: Float) {
+        settingsManager.setContinuousBoostGain(for: app.persistenceIdentifier, to: nil)
         volumeState.setVolume(for: app.id, to: volume, identifier: app.persistenceIdentifier)
         if let deviceUID = appDeviceRouting[app.id] {
             ensureTapExists(for: app, deviceUID: deviceUID)
@@ -659,6 +746,7 @@ final class AudioEngine {
     // MARK: - Boost
 
     func setBoost(for app: AudioApp, to boost: BoostLevel) {
+        settingsManager.setContinuousBoostGain(for: app.persistenceIdentifier, to: nil)
         volumeState.setBoost(for: app.id, to: boost, identifier: app.persistenceIdentifier)
         if let tap = taps[app.id] {
             tap.volume = effectiveVolume(for: app.id, deviceUIDs: tap.currentDeviceUIDs)
@@ -675,7 +763,13 @@ final class AudioEngine {
     /// device's software gain; multi-destination routing keeps `appGain` alone
     /// because per-device software gain has no unambiguous meaning across fan-out.
     private func effectiveVolume(for pid: pid_t, deviceUIDs: [String]? = nil) -> Float {
-        let appGain = volumeState.getVolume(for: pid) * volumeState.getBoost(for: pid).rawValue
+        let appGain: Float
+        if let app = apps.first(where: { $0.id == pid }),
+           let continuous = settingsManager.getContinuousBoostGain(for: app.persistenceIdentifier) {
+            appGain = continuous
+        } else {
+            appGain = volumeState.getVolume(for: pid) * volumeState.getBoost(for: pid).rawValue
+        }
 
         guard let resolvedUIDs = deviceUIDs, resolvedUIDs.count == 1,
               let primaryUID = resolvedUIDs.first,
@@ -1435,14 +1529,16 @@ final class AudioEngine {
         }
 
         // If the disconnected device was the system default, override to priority fallback
-        if wasDefaultOutput {
+        // when automatic preferred-device switching is enabled.
+        if wasDefaultOutput && settingsManager.appSettings.autoSwitchPreferredDevices {
             reEvaluateOutputDefault(excluding: deviceUID)
         }
     }
 
     /// Called when a device appears - switches pinned apps back to their preferred device
     private func handleDeviceConnected(_ deviceUID: String, name deviceName: String) {
-        // Register newly connected device in priority list
+        // Remember display name and register newly connected device in priority list
+        settingsManager.rememberOutputDevice(uid: deviceUID, name: deviceName)
         settingsManager.ensureDeviceInPriority(deviceUID)
 
         var affectedApps: [AudioApp] = []
@@ -1536,13 +1632,19 @@ final class AudioEngine {
             installAliveWatcher(deviceID: device.id, uid: deviceUID, name: deviceName)
         }
 
-        if isNewDeviceHigherPriority, deviceUID != currentDefault {
-            // A higher-priority device reconnected — switch to it
-            reEvaluateOutputDefault()
-        } else if !isNewDeviceHigherPriority, currentDefault == deviceUID {
-            // macOS already auto-switched to the lower-priority device — restore
-            // what the user was on (not highest priority — they may have chosen a mid-priority device)
-            restoreConfirmedDefault()
+        if settingsManager.appSettings.autoSwitchPreferredDevices {
+            if isNewDeviceHigherPriority, deviceUID != currentDefault {
+                // A higher-priority device reconnected — switch to it (and update Global Master if tracked)
+                if let resolvedUID = reEvaluateOutputDefault() {
+                    if settingsManager.globalMasterDeviceUID != nil {
+                        settingsManager.setGlobalMasterDeviceUID(resolvedUID)
+                    }
+                }
+            } else if !isNewDeviceHigherPriority, currentDefault == deviceUID {
+                // macOS already auto-switched to the lower-priority device — restore
+                // what the user was on (not highest priority — they may have chosen a mid-priority device)
+                restoreConfirmedDefault()
+            }
         }
 
         // Cancel any existing PENDING_AUTOSWITCH before entering a new one.
@@ -2126,8 +2228,29 @@ final class AudioEngine {
         }
     }
 
-    /// Called when an input device connects — restores locked/preferred device and guards against auto-switch.
+    /// Called when an input device connects — evaluates preferred input priority or restores locked device.
     private func handleInputDeviceConnected(_ deviceUID: String, name deviceName: String) {
+        settingsManager.rememberInputDevice(uid: deviceUID, name: deviceName)
+
+        if settingsManager.appSettings.autoSwitchPreferredDevices,
+           let preferredInput = PreferredDeviceResolver.resolveHighestPriorityConnected(
+               autoSwitchEnabled: true,
+               priorityOrder: settingsManager.inputDevicePriorityOrder,
+               connectedDevices: inputDevices,
+               uid: { $0.uid },
+               isAlive: { self.isAliveCheck($0.id) }
+           ) {
+            if preferredInput.uid == deviceUID && preferredInput.uid != deviceVolumeMonitor.defaultInputDeviceUID {
+                logger.info("Higher-priority input device connected: \(deviceName), switching default input")
+                if deviceVolumeMonitor.setDefaultInputDevice(preferredInput.id) {
+                    inputEchoTracker.increment(preferredInput.uid)
+                    if settingsManager.appSettings.lockInputDevice {
+                        settingsManager.setLockedInputDeviceUID(preferredInput.uid)
+                    }
+                }
+            }
+        }
+
         guard settingsManager.appSettings.lockInputDevice else { return }
 
         // If the reconnected device is the user's preferred device, restore the lock to it
@@ -2186,7 +2309,7 @@ final class AudioEngine {
         )
 
         // If the disconnected device was the default input, override to priority fallback
-        if wasDefaultInput {
+        if wasDefaultInput && settingsManager.appSettings.autoSwitchPreferredDevices {
             reEvaluateInputDefault(excluding: deviceUID)
         }
 

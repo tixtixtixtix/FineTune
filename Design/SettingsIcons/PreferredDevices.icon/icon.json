@@ -1,0 +1,66 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.13500,0.14000,0.16000,1.00000",
+      "srgb:0.04000,0.04200,0.05200,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "name": "PriorityBars",
+      "layers": [
+        {
+          "name": "PriorityBars",
+          "image-name": "priority-bars.svg",
+          "glass": true,
+          "specular": true,
+          "fill": {
+            "linear-gradient": [
+              "srgb:1.00000,0.63137,0.30588,1.00000",
+              "srgb:1.00000,0.23137,0.18824,1.00000"
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.45
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.36
+      }
+    },
+    {
+      "name": "RankMarkers",
+      "layers": [
+        {
+          "name": "RankMarkers",
+          "image-name": "rank-markers.svg",
+          "glass": true,
+          "specular": true,
+          "fill": {
+            "linear-gradient": [
+              "srgb:0.96078,0.96863,0.98431,1.00000",
+              "srgb:0.72157,0.75294,0.80784,1.00000"
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.45
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.26
+      }
+    }
+  ],
+  "supported-platforms": {
+    "circles": [
+      "watchOS"
+    ],
+    "squares": "shared"
+  }
+}

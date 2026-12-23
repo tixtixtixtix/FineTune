@@ -30,8 +30,12 @@ nonisolated struct AppSettings: Codable, Equatable {
     // Audio
     var defaultNewAppVolume: Float = 1.0      // 100% (unity gain)
 
-    // Input Device Lock
+    // Input Device Lock & Preferred Devices
     var lockInputDevice: Bool = true          // Prevent auto-switching input device
+    var autoSwitchPreferredDevices: Bool = true  // Switch to preferred output/input device automatically
+
+    // Boost Mode
+    var boostModeEnabled: Bool = false        // Extends volume slider scale from 0-100% to 0-200%
 
     // Notifications
     var showDeviceDisconnectAlerts: Bool = true
@@ -69,6 +73,8 @@ nonisolated struct AppSettings: Codable, Equatable {
         menuBarIconStyle = try c.decodeIfPresent(MenuBarIconStyle.self, forKey: .menuBarIconStyle) ?? .default
         defaultNewAppVolume = try c.decodeIfPresent(Float.self, forKey: .defaultNewAppVolume) ?? 1.0
         lockInputDevice = try c.decodeIfPresent(Bool.self, forKey: .lockInputDevice) ?? true
+        autoSwitchPreferredDevices = try c.decodeIfPresent(Bool.self, forKey: .autoSwitchPreferredDevices) ?? true
+        boostModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .boostModeEnabled) ?? false
         showDeviceDisconnectAlerts = try c.decodeIfPresent(Bool.self, forKey: .showDeviceDisconnectAlerts) ?? true
         loudnessCompensationEnabled = try c.decodeIfPresent(Bool.self, forKey: .loudnessCompensationEnabled) ?? false
         loudnessEqualizationEnabled = try c.decodeIfPresent(Bool.self, forKey: .loudnessEqualizationEnabled) ?? false
@@ -128,6 +134,10 @@ final class SettingsManager {
         // Device priority (ordered device UIDs, highest priority first)
         var outputDevicePriority: [String] = []
         var inputDevicePriority: [String] = []
+        var knownOutputDeviceNames: [String: String] = [:]
+        var knownInputDeviceNames: [String: String] = [:]
+        var globalMasterDeviceUID: String? = nil
+        var appBoostGains: [String: Float] = [:]  // persistenceIdentifier → continuous gain (0.0...2.0)
 
         // Hidden devices (UIDs of devices suppressed from the main view)
         var hiddenOutputDeviceUIDs: Set<String> = []
@@ -182,6 +192,12 @@ final class SettingsManager {
             deviceIconOverrides = try c.decodeIfPresent([String: String].self, forKey: .deviceIconOverrides) ?? [:]
             outputDevicePriority = try c.decodeIfPresent([String].self, forKey: .outputDevicePriority) ?? []
             inputDevicePriority = try c.decodeIfPresent([String].self, forKey: .inputDevicePriority) ?? []
+            knownOutputDeviceNames = try c.decodeIfPresent([String: String].self, forKey: .knownOutputDeviceNames) ?? [:]
+            knownInputDeviceNames = try c.decodeIfPresent([String: String].self, forKey: .knownInputDeviceNames) ?? [:]
+            globalMasterDeviceUID = try c.decodeIfPresent(String.self, forKey: .globalMasterDeviceUID)
+            appBoostGains = (try c.decodeIfPresent([String: Float].self, forKey: .appBoostGains) ?? [:])
+                .filter { $0.value.isFinite && $0.value >= 0 }
+                .mapValues { min($0, 2.0) }
             hiddenOutputDeviceUIDs = try c.decodeIfPresent(Set<String>.self, forKey: .hiddenOutputDeviceUIDs) ?? []
             hiddenInputDeviceUIDs = try c.decodeIfPresent(Set<String>.self, forKey: .hiddenInputDeviceUIDs) ?? []
             deviceAutoEQ = try c.decodeIfPresent([String: AutoEQSelection].self, forKey: .deviceAutoEQ) ?? [:]
@@ -499,6 +515,92 @@ final class SettingsManager {
     func ensureInputDeviceInPriority(_ uid: String) {
         guard !settings.inputDevicePriority.contains(uid) else { return }
         settings.inputDevicePriority.append(uid)
+        scheduleSave()
+    }
+
+    // MARK: - Preferred Devices Metadata & Global Master
+
+    var knownOutputDeviceNames: [String: String] {
+        settings.knownOutputDeviceNames
+    }
+
+    var knownInputDeviceNames: [String: String] {
+        settings.knownInputDeviceNames
+    }
+
+    func rememberOutputDevice(uid: String, name: String) {
+        guard settings.knownOutputDeviceNames[uid] != name else { return }
+        settings.knownOutputDeviceNames[uid] = name
+        scheduleSave()
+    }
+
+    func rememberInputDevice(uid: String, name: String) {
+        guard settings.knownInputDeviceNames[uid] != name else { return }
+        settings.knownInputDeviceNames[uid] = name
+        scheduleSave()
+    }
+
+    func addOutputDeviceToPriority(uid: String, name: String) {
+        settings.knownOutputDeviceNames[uid] = name
+        settings.outputDevicePriority = PreferredDeviceResolver.adding(uid, to: settings.outputDevicePriority)
+        scheduleSave()
+    }
+
+    func removeOutputDeviceFromPriority(uid: String) {
+        settings.outputDevicePriority = PreferredDeviceResolver.removing(uid, from: settings.outputDevicePriority)
+        scheduleSave()
+    }
+
+    func moveOutputDeviceUp(uid: String) {
+        settings.outputDevicePriority = PreferredDeviceResolver.movingUp(uid, in: settings.outputDevicePriority)
+        scheduleSave()
+    }
+
+    func moveOutputDeviceDown(uid: String) {
+        settings.outputDevicePriority = PreferredDeviceResolver.movingDown(uid, in: settings.outputDevicePriority)
+        scheduleSave()
+    }
+
+    func addInputDeviceToPriority(uid: String, name: String) {
+        settings.knownInputDeviceNames[uid] = name
+        settings.inputDevicePriority = PreferredDeviceResolver.adding(uid, to: settings.inputDevicePriority)
+        scheduleSave()
+    }
+
+    func removeInputDeviceFromPriority(uid: String) {
+        settings.inputDevicePriority = PreferredDeviceResolver.removing(uid, from: settings.inputDevicePriority)
+        scheduleSave()
+    }
+
+    func moveInputDeviceUp(uid: String) {
+        settings.inputDevicePriority = PreferredDeviceResolver.movingUp(uid, in: settings.inputDevicePriority)
+        scheduleSave()
+    }
+
+    func moveInputDeviceDown(uid: String) {
+        settings.inputDevicePriority = PreferredDeviceResolver.movingDown(uid, in: settings.inputDevicePriority)
+        scheduleSave()
+    }
+
+    var globalMasterDeviceUID: String? {
+        settings.globalMasterDeviceUID
+    }
+
+    func setGlobalMasterDeviceUID(_ uid: String?) {
+        settings.globalMasterDeviceUID = uid
+        scheduleSave()
+    }
+
+    func getContinuousBoostGain(for identifier: String) -> Float? {
+        settings.appBoostGains[identifier]
+    }
+
+    func setContinuousBoostGain(for identifier: String, to gain: Float?) {
+        if let gain, gain.isFinite {
+            settings.appBoostGains[identifier] = min(max(gain, 0), 2.0)
+        } else {
+            settings.appBoostGains.removeValue(forKey: identifier)
+        }
         scheduleSave()
     }
 
@@ -854,6 +956,10 @@ final class SettingsManager {
         settings.deviceIconOverrides.removeAll()
         settings.outputDevicePriority.removeAll()
         settings.inputDevicePriority.removeAll()
+        settings.knownOutputDeviceNames.removeAll()
+        settings.knownInputDeviceNames.removeAll()
+        settings.globalMasterDeviceUID = nil
+        settings.appBoostGains.removeAll()
         settings.hiddenOutputDeviceUIDs.removeAll()
         settings.hiddenInputDeviceUIDs.removeAll()
         settings.autoEQPreampEnabled = true

@@ -1,0 +1,1606 @@
+//
+//  DropletAudioEngine.swift
+//  AdvancedAudioControl
+//
+//  Real-time CoreAudio engine forked from FineTune for DroppyKit.
+//  Uses 100% public CoreAudio / Darwin sysctl APIs and host.preferences persistence.
+//
+
+import AppKit
+import AudioToolbox
+import Combine
+import Darwin
+import DroppyKit
+import Foundation
+import SwiftUI
+
+@MainActor
+public final class DropletAudioEngine: ObservableObject {
+
+    // MARK: - Published State
+
+    @Published public private(set) var outputDevices: [DropletAudioDevice] = []
+    @Published public private(set) var inputDevices: [DropletAudioDevice] = []
+    @Published public private(set) var activeOutputUID: String = ""
+    @Published public private(set) var activeInputUID: String = ""
+    @Published public private(set) var apps: [DropletAudioApp] = []
+
+    // Shared live HUD state for smooth in-place morphing across Boost, Mute, and Global Master
+    public struct AudioHUDState: Equatable, Sendable {
+        public let symbol: String
+        public let symbolColor: Color
+        public let trailingText: String
+        public let trailingColor: Color
+        public let key: String
+    }
+
+    @Published public private(set) var hudState = AudioHUDState(
+        symbol: "speaker.wave.2.fill",
+        symbolColor: .white,
+        trailingText: "On",
+        trailingColor: .white,
+        key: "init"
+    )
+
+    // UI Mode State (Notch)
+    @Published public var selectedControlTab: ControlTab = .output
+    @Published public var isBoostMode: Bool = false {
+        didSet {
+            guard oldValue != isBoostMode else { return }
+            persistPreferences()
+            presentSharedAudioHUD(
+                symbol: isBoostMode ? "bolt.fill" : "bolt.slash.fill",
+                symbolColor: isBoostMode ? Color(red: 0.96, green: 0.58, blue: 0.06) : Color.white.opacity(0.75),
+                trailingText: isBoostMode ? "200%" : "100%",
+                trailingColor: isBoostMode ? Color(red: 1.0, green: 0.68, blue: 0.18) : Color.white.opacity(0.80),
+                key: isBoostMode ? "boost-on" : "boost-off",
+                accessibilityLabel: isBoostMode ? "Boost Mode on, 200 percent" : "Boost Mode off, 100 percent"
+            )
+        }
+    }
+    @Published public var isEQMode: Bool = false {
+        didSet {
+            if !isEQMode {
+                selectedEQAppID = nil
+            }
+        }
+    }
+    @Published public var selectedEQAppID: pid_t? = nil {
+        didSet {
+            if let pid = selectedEQAppID {
+                ensureSpectrumTap(for: pid)
+            }
+        }
+    }
+    @Published public private(set) var isGlobalMuted: Bool = false
+    @Published public private(set) var isMicMuted: Bool = false
+
+    // Global Master Output Reference
+    @Published public var globalMasterDeviceUID: String? = nil {
+        didSet {
+            guard oldValue != globalMasterDeviceUID else { return }
+            persistPreferences()
+            rerouteGlobalMasterApps()
+        }
+    }
+
+    // Preferred Devices (Settings Only)
+    @Published public var autoSwitchPreferredDevices: Bool = true {
+        didSet {
+            guard oldValue != autoSwitchPreferredDevices else { return }
+            persistPreferences()
+            if autoSwitchPreferredDevices {
+                applyPreferredOutputPriorityNow()
+                applyPreferredInputPriorityNow()
+            }
+        }
+    }
+    @Published public var outputPriorityOrder: [String] = [] {
+        didSet {
+            guard oldValue != outputPriorityOrder else { return }
+            persistPreferences()
+        }
+    }
+    @Published public var inputPriorityOrder: [String] = [] {
+        didSet {
+            guard oldValue != inputPriorityOrder else { return }
+            persistPreferences()
+        }
+    }
+    @Published public var knownOutputNames: [String: String] = [:]
+    @Published public var knownInputNames: [String: String] = [:]
+
+    // Persisted Per-App Preferences
+    @Published public var savedAppGains: [String: Double] = [:]
+    @Published public var savedAppMutes: [String: Bool] = [:]
+    @Published public var savedAppRoutes: [String: String] = [:]
+    @Published public var savedAppEQ: [String: DropletThreeBandEQ] = [:]
+    @Published public var defaultEQPreset: EQPreset = .flat {
+        didSet {
+            guard oldValue != defaultEQPreset else { return }
+            persistPreferences()
+        }
+    }
+    @Published public var softLimiterEnabled: Bool = true {
+        didSet {
+            guard oldValue != softLimiterEnabled else { return }
+            persistPreferences()
+        }
+    }
+
+    public enum ControlTab: String, CaseIterable, Sendable {
+        case output
+        case input
+    }
+
+    public enum EQPreset: String, CaseIterable, Identifiable, Codable, Sendable {
+        case flat = "Flat"
+        case bassBoost = "Bass Boost"
+        case vocalClarity = "Vocal Clarity"
+        case trebleLift = "Treble Lift"
+        case lateNight = "Late Night"
+
+        public var id: String { rawValue }
+
+        public var symbolName: String {
+            switch self {
+            case .flat: return "waveform"
+            case .bassBoost: return "speaker.wave.3.fill"
+            case .vocalClarity: return "mic.fill"
+            case .trebleLift: return "sparkles"
+            case .lateNight: return "moon.fill"
+            }
+        }
+
+        public var eq: DropletThreeBandEQ {
+            switch self {
+            case .flat: return DropletThreeBandEQ(lowDB: 0, midDB: 0, highDB: 0, isEnabled: true)
+            case .bassBoost: return DropletThreeBandEQ(lowDB: 6.5, midDB: 0.5, highDB: 1.5, isEnabled: true)
+            case .vocalClarity: return DropletThreeBandEQ(lowDB: -2.0, midDB: 4.5, highDB: 2.5, isEnabled: true)
+            case .trebleLift: return DropletThreeBandEQ(lowDB: 0.0, midDB: 1.0, highDB: 6.0, isEnabled: true)
+            case .lateNight: return DropletThreeBandEQ(lowDB: -4.0, midDB: 2.0, highDB: -1.5, isEnabled: true)
+            }
+        }
+    }
+
+    // MARK: - Private State
+
+    private var host: DropletHost?
+    private var taps: [pid_t: DropletCoreAudioTap] = [:]
+    public private(set) var lastTapError: String? = nil
+    private var deviceBoostMultipliers: [String: Double] = [:]
+    private var preMuteVolumes: [AudioDeviceID: Float32] = [:]
+    private var isActivated = false
+    private var isHydratingPreferences = false
+    private var isApplyingPreferredSwitch = false
+    private var suppressHUD = true
+
+    private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
+    private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var processesListenerBlock: AudioObjectPropertyListenerBlock?
+    private var volumeListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
+
+    private var processPollTimer: Timer?
+    private var cancellables: Set<AnyCancellable> = []
+
+    // Preference keys inside Droppy's droplet-scoped preference domain
+    private enum PrefKey {
+        static let autoSwitch = "preferred.autoSwitch"
+        static let outputPriority = "preferred.outputOrder"
+        static let inputPriority = "preferred.inputOrder"
+        static let outputNames = "preferred.outputNames"
+        static let inputNames = "preferred.inputNames"
+        static let globalMaster = "audio.globalMasterUID"
+        static let boostMode = "audio.boostMode"
+        static let appGains = "audio.appGains"
+        static let appMutes = "audio.appMutes"
+        static let appRoutes = "audio.appRoutes"
+        static let appEQ = "audio.appEQ"
+        static let defaultPreset = "audio.defaultEQPreset"
+        static let softLimiter = "audio.softLimiter"
+    }
+
+    public init() {}
+
+    // MARK: - Lifecycle
+
+    public func activate(host: DropletHost) {
+        guard !isActivated else { return }
+        self.host = host
+        isActivated = true
+        suppressHUD = true
+
+        loadPreferences(from: host.preferences)
+        refreshAllDevices(triggerPreferredSwitch: false)
+        refreshAudioApps()
+        installCoreAudioListeners()
+        startProcessMonitorTimer()
+
+        suppressHUD = false
+        host.log.info("DropletAudioEngine activated (\(outputDevices.count) outputs, \(inputDevices.count) inputs, \(apps.count) audio apps)")
+    }
+
+    public func deactivate() {
+        guard isActivated else { return }
+        isActivated = false
+
+        processPollTimer?.invalidate()
+        processPollTimer = nil
+        cancellables.removeAll()
+
+        removeCoreAudioListeners()
+
+        for tap in taps.values {
+            tap.invalidate()
+        }
+        taps.removeAll()
+        host = nil
+    }
+
+    // MARK: - Preview / Live Data Resolution
+
+    /// Devices shown in UI: live devices, falling back to realistic demo fixtures ONLY in non-interactive previews.
+    public func displayedDevices(for tab: ControlTab, isPreview: Bool) -> [DropletAudioDevice] {
+        let live = tab == .output ? outputDevices : inputDevices
+        if isPreview && live.isEmpty {
+            return tab == .output ? Self.previewOutputDevices : Self.previewInputDevices
+        }
+        if isPreview && tab == .output && live.count == 1 {
+            // Ensure preview shows both active + inactive device pill like the documentation
+            return [live[0], Self.previewOutputDevices[1]]
+        }
+        return live
+    }
+
+    public func displayedActiveUID(for tab: ControlTab, isPreview: Bool) -> String {
+        let active = tab == .output ? activeOutputUID : activeInputUID
+        if !active.isEmpty { return active }
+        if isPreview {
+            return tab == .output ? Self.previewOutputDevices[0].uid : Self.previewInputDevices[0].uid
+        }
+        return ""
+    }
+
+    public func displayedApps(isPreview: Bool) -> [DropletAudioApp] {
+        if !apps.isEmpty { return apps }
+        if isPreview { return Self.previewApps }
+        return []
+    }
+
+    public var resolvedGlobalMasterUID: String {
+        if let uid = globalMasterDeviceUID, outputDevices.contains(where: { $0.uid == uid }) {
+            return uid
+        }
+        return activeOutputUID.isEmpty ? (outputDevices.first?.uid ?? "") : activeOutputUID
+    }
+
+    public var resolvedGlobalMasterName: String {
+        let uid = resolvedGlobalMasterUID
+        return outputDevices.first(where: { $0.uid == uid })?.name
+            ?? knownOutputNames[uid]
+            ?? "System Default"
+    }
+
+    // MARK: - Device Actions
+
+    public func selectOutputDevice(_ uid: String) {
+        guard let device = outputDevices.first(where: { $0.uid == uid }) else { return }
+        setSystemDefaultDevice(device.deviceID, isInput: false)
+        activeOutputUID = uid
+        host?.feedback.play(.tick)
+        if globalMasterDeviceUID == nil {
+            rerouteGlobalMasterApps()
+        }
+    }
+
+    public func selectInputDevice(_ uid: String) {
+        guard let device = inputDevices.first(where: { $0.uid == uid }) else { return }
+        setSystemDefaultDevice(device.deviceID, isInput: true)
+        activeInputUID = uid
+        host?.feedback.play(.tick)
+    }
+
+    public func setGlobalMaster(deviceUID: String) {
+        guard outputDevices.contains(where: { $0.uid == deviceUID }) else { return }
+        globalMasterDeviceUID = deviceUID
+        let name = outputDevices.first(where: { $0.uid == deviceUID })?.name ?? deviceUID
+        host?.feedback.play(.success)
+        presentSharedAudioHUD(
+            symbol: "globe",
+            symbolColor: .accentColor,
+            trailingText: "Global",
+            trailingColor: .white,
+            key: "global-\(deviceUID)",
+            accessibilityLabel: "Global Volume set to \(name)"
+        )
+    }
+
+    public func setDeviceVolume(_ uid: String, isInput: Bool, to gain: Double) {
+        let clamped = min(max(gain.isFinite ? gain : 0, 0.0), 2.0)
+        if isInput {
+            guard let idx = inputDevices.firstIndex(where: { $0.uid == uid }) else { return }
+            let hardwareScalar = min(clamped, 1.0)
+            inputDevices[idx].volume = hardwareScalar
+            inputDevices[idx].isMuted = hardwareScalar <= 0.001
+            if hardwareScalar > 0.001 && isMicMuted && uid == activeInputUID {
+                isMicMuted = false
+            }
+            setHardwareVolume(deviceID: inputDevices[idx].deviceID, isInput: true, scalar: Float32(hardwareScalar))
+            setHardwareMute(deviceID: inputDevices[idx].deviceID, isInput: true, muted: hardwareScalar <= 0.001)
+            return
+        }
+
+        guard let idx = outputDevices.firstIndex(where: { $0.uid == uid }) else { return }
+        outputDevices[idx].volume = clamped
+        outputDevices[idx].isMuted = clamped <= 0.001
+        if clamped > 0.001 && isGlobalMuted && (uid == resolvedGlobalMasterUID || uid == activeOutputUID) {
+            isGlobalMuted = false
+            for app in apps {
+                taps[app.id]?.isMuted = app.isMuted
+            }
+        }
+
+        let hardwareScalar = min(clamped, 1.0)
+        setHardwareVolume(deviceID: outputDevices[idx].deviceID, isInput: false, scalar: Float32(hardwareScalar))
+        setHardwareMute(deviceID: outputDevices[idx].deviceID, isInput: false, muted: clamped <= 0.001)
+
+        // Track software boost portion (> 1.0) for taps targeting this device
+        deviceBoostMultipliers[uid] = max(clamped, 1.0)
+        syncTapGainsForDevice(uid)
+    }
+
+    public func toggleDeviceMute(_ uid: String, isInput: Bool) {
+        if isInput {
+            guard let idx = inputDevices.firstIndex(where: { $0.uid == uid }) else { return }
+            let next = !inputDevices[idx].isMuted
+            inputDevices[idx].isMuted = next
+            setHardwareMute(deviceID: inputDevices[idx].deviceID, isInput: true, muted: next)
+            if uid == activeInputUID {
+                isMicMuted = next
+            }
+        } else {
+            guard let idx = outputDevices.firstIndex(where: { $0.uid == uid }) else { return }
+            let next = !outputDevices[idx].isMuted
+            outputDevices[idx].isMuted = next
+            setHardwareMute(deviceID: outputDevices[idx].deviceID, isInput: false, muted: next)
+            if uid == resolvedGlobalMasterUID {
+                isGlobalMuted = next
+            }
+        }
+    }
+
+    public func toggleGlobalMute() {
+        setGlobalMute(!isGlobalMuted)
+    }
+
+    public func setGlobalMute(_ muted: Bool) {
+        isGlobalMuted = muted
+
+        let targetUIDs = Set([resolvedGlobalMasterUID, activeOutputUID].filter { !$0.isEmpty })
+        for idx in outputDevices.indices where targetUIDs.contains(outputDevices[idx].uid) {
+            outputDevices[idx].isMuted = muted
+            setHardwareMute(deviceID: outputDevices[idx].deviceID, isInput: false, muted: muted)
+        }
+
+        // Mirror global mute onto active per-app taps so individually routed apps silence immediately too
+        for app in apps {
+            if let tap = taps[app.id] {
+                tap.isMuted = muted || app.isMuted
+            }
+        }
+
+        host?.feedback.play(.tick)
+        presentSharedAudioHUD(
+            symbol: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+            symbolColor: muted ? Color(red: 1.0, green: 0.34, blue: 0.34) : .white,
+            trailingText: muted ? "Muted" : "On",
+            trailingColor: muted ? Color(red: 1.0, green: 0.42, blue: 0.42) : .white,
+            key: muted ? "mute-on" : "mute-off",
+            accessibilityLabel: muted ? "Global Mute on" : "Global Mute off"
+        )
+    }
+
+    public func toggleMicMute() {
+        setMicMute(!isMicMuted)
+    }
+
+    public func setMicMute(_ muted: Bool) {
+        isMicMuted = muted
+
+        let targetUID = activeInputUID.isEmpty ? (inputDevices.first?.uid ?? "") : activeInputUID
+        if let idx = inputDevices.firstIndex(where: { $0.uid == targetUID }) {
+            inputDevices[idx].isMuted = muted
+            setHardwareMute(deviceID: inputDevices[idx].deviceID, isInput: true, muted: muted)
+        }
+
+        host?.feedback.play(.tick)
+        presentSharedAudioHUD(
+            symbol: muted ? "mic.slash.fill" : "mic.fill",
+            symbolColor: muted ? Color(red: 1.0, green: 0.34, blue: 0.34) : .white,
+            trailingText: muted ? "Muted" : "On",
+            trailingColor: muted ? Color(red: 1.0, green: 0.42, blue: 0.42) : .white,
+            key: muted ? "mic-mute-on" : "mic-mute-off",
+            accessibilityLabel: muted ? "Microphone muted" : "Microphone on"
+        )
+    }
+
+    /// Ensures a live CoreAudio process tap is active for `pid` so real-time FFT waveform data flows.
+    public func ensureSpectrumTap(for pid: pid_t) {
+        guard let app = apps.first(where: { $0.id == pid }) else { return }
+        _ = ensureTapIfNeeded(for: app, forceForSpectrum: true)
+    }
+
+    /// Diagnostics helper for MCP live inspection of tap & FFT health.
+    public func tapDiagnostics(for pid: pid_t) -> (active: Bool, peak: Double, maxBar: Double) {
+        guard let tap = taps[pid] else { return (false, 0, 0) }
+        let bars = tap.liveSpectrumSnapshot()
+        return (true, Double(tap.peakLevel), bars.max() ?? 0)
+    }
+
+    /// Lock-free 60fps spectrum read for `InlineThreeBandEqualizerView` — never triggers `objectWillChange`.
+    public func liveSpectrumValues(for pid: pid_t, isPreview: Bool) -> [Double] {
+        if isPreview {
+            return DropletThreeBandEQ.defaultSpectrum
+        }
+        guard !isGlobalMuted else {
+            return DropletThreeBandEQ.idleSpectrum
+        }
+        if let app = apps.first(where: { $0.id == pid }), app.isMuted {
+            return DropletThreeBandEQ.idleSpectrum
+        }
+        guard let tap = taps[pid] else {
+            return DropletThreeBandEQ.idleSpectrum
+        }
+        return tap.liveSpectrumSnapshot()
+    }
+
+    // MARK: - Per-App Audio Actions
+
+    public func setAppVolume(pid: pid_t, gain: Double) {
+        let clamped = min(max(gain.isFinite ? gain : 1.0, 0.0), 2.0)
+        guard let idx = apps.firstIndex(where: { $0.id == pid }) else { return }
+        apps[idx].gain = clamped
+        if clamped > 0.001 && apps[idx].isMuted {
+            apps[idx].isMuted = false
+        }
+        savedAppGains[apps[idx].persistenceID] = clamped
+        savedAppMutes[apps[idx].persistenceID] = apps[idx].isMuted
+
+        let tap = ensureTapIfNeeded(for: apps[idx])
+        tap?.gain = Float(effectiveGain(for: apps[idx]))
+        tap?.isMuted = isGlobalMuted || apps[idx].isMuted
+        persistPreferences()
+    }
+
+    public func toggleAppMute(pid: pid_t) {
+        guard let idx = apps.firstIndex(where: { $0.id == pid }) else { return }
+        apps[idx].isMuted.toggle()
+        savedAppMutes[apps[idx].persistenceID] = apps[idx].isMuted
+        let tap = ensureTapIfNeeded(for: apps[idx])
+        tap?.isMuted = isGlobalMuted || apps[idx].isMuted
+        persistPreferences()
+    }
+
+    public func setAppRoute(pid: pid_t, deviceUID: String?) {
+        guard let idx = apps.firstIndex(where: { $0.id == pid }) else { return }
+        apps[idx].routedDeviceUID = deviceUID
+        if let deviceUID {
+            savedAppRoutes[apps[idx].persistenceID] = deviceUID
+        } else {
+            savedAppRoutes.removeValue(forKey: apps[idx].persistenceID)
+        }
+
+        let targetUID = deviceUID ?? resolvedGlobalMasterUID
+        if !targetUID.isEmpty {
+            if let existing = taps[pid] {
+                try? existing.switchDevice(to: targetUID)
+                existing.gain = Float(effectiveGain(for: apps[idx]))
+            } else {
+                _ = ensureTapIfNeeded(for: apps[idx])
+            }
+        }
+        persistPreferences()
+        host?.feedback.play(.tick)
+    }
+
+    public func setAppEQ(pid: pid_t, eq: DropletThreeBandEQ) {
+        guard let idx = apps.firstIndex(where: { $0.id == pid }) else { return }
+        apps[idx].eq = eq
+        savedAppEQ[apps[idx].persistenceID] = eq
+
+        let tap = ensureTapIfNeeded(for: apps[idx], forceForSpectrum: true)
+        tap?.updateEQ(eq)
+        persistPreferences()
+    }
+
+    public func resetAppEQ(pid: pid_t) {
+        setAppEQ(pid: pid, eq: .flat)
+    }
+
+    public func applyDefaultPresetToAllApps(_ preset: EQPreset) {
+        defaultEQPreset = preset
+        let eq = preset.eq
+        for i in apps.indices {
+            apps[i].eq = eq
+            savedAppEQ[apps[i].persistenceID] = eq
+            if let tap = taps[apps[i].id] {
+                tap.updateEQ(eq)
+            }
+        }
+        persistPreferences()
+    }
+
+    public func resetAllAppRoutesToGlobal() {
+        savedAppRoutes.removeAll()
+        for i in apps.indices {
+            apps[i].routedDeviceUID = nil
+            let targetUID = resolvedGlobalMasterUID
+            if !targetUID.isEmpty, let tap = taps[apps[i].id] {
+                try? tap.switchDevice(to: targetUID)
+            }
+        }
+        persistPreferences()
+    }
+
+    public func outputIndicator(for app: DropletAudioApp) -> DropletAppOutputIndicator {
+        guard let routedUID = app.routedDeviceUID else {
+            return .globalMaster
+        }
+        if let dev = outputDevices.first(where: { $0.uid == routedUID }) {
+            return (dev.isBuiltIn && !dev.isHeadphones) ? .builtInSpeaker : .externalDevice
+        }
+        // Fallback check on remembered name
+        let name = (knownOutputNames[routedUID] ?? "").lowercased()
+        if name.contains("macbook") || name.contains("built-in") {
+            return .builtInSpeaker
+        }
+        return .externalDevice
+    }
+
+    // MARK: - Preferred Devices Management (Settings Only)
+
+    public var outputPriorityEntries: [DropletPreferredDeviceEntry] {
+        DropletPreferredDeviceResolver.buildEntries(
+            priorityOrder: outputPriorityOrder,
+            connectedDevices: outputDevices,
+            rememberedNames: knownOutputNames,
+            defaultUID: activeOutputUID
+        )
+    }
+
+    public var inputPriorityEntries: [DropletPreferredDeviceEntry] {
+        DropletPreferredDeviceResolver.buildEntries(
+            priorityOrder: inputPriorityOrder,
+            connectedDevices: inputDevices,
+            rememberedNames: knownInputNames,
+            defaultUID: activeInputUID
+        )
+    }
+
+    public var availableOutputsToAdd: [DropletAudioDevice] {
+        let existing = Set(outputPriorityOrder)
+        return outputDevices.filter { !existing.contains($0.uid) }
+    }
+
+    public var availableInputsToAdd: [DropletAudioDevice] {
+        let existing = Set(inputPriorityOrder)
+        return inputDevices.filter { !existing.contains($0.uid) }
+    }
+
+    public func addOutputToPriority(_ uid: String) {
+        guard !outputPriorityOrder.contains(uid) else { return }
+        if let dev = outputDevices.first(where: { $0.uid == uid }) {
+            knownOutputNames[uid] = dev.name
+        }
+        outputPriorityOrder.append(uid)
+        if autoSwitchPreferredDevices {
+            applyPreferredOutputPriorityNow()
+        }
+    }
+
+    public func addInputToPriority(_ uid: String) {
+        guard !inputPriorityOrder.contains(uid) else { return }
+        if let dev = inputDevices.first(where: { $0.uid == uid }) {
+            knownInputNames[uid] = dev.name
+        }
+        inputPriorityOrder.append(uid)
+        if autoSwitchPreferredDevices {
+            applyPreferredInputPriorityNow()
+        }
+    }
+
+    public func moveOutputPriorityUp(_ uid: String) {
+        outputPriorityOrder = DropletPreferredDeviceResolver.moveUp(uid, in: outputPriorityOrder)
+        if autoSwitchPreferredDevices { applyPreferredOutputPriorityNow() }
+    }
+
+    public func moveOutputPriorityDown(_ uid: String) {
+        outputPriorityOrder = DropletPreferredDeviceResolver.moveDown(uid, in: outputPriorityOrder)
+        if autoSwitchPreferredDevices { applyPreferredOutputPriorityNow() }
+    }
+
+    public func reorderOutputPriority(moving draggedUID: String, before targetUID: String) {
+        guard draggedUID != targetUID,
+              let fromIdx = outputPriorityOrder.firstIndex(of: draggedUID),
+              let toIdx = outputPriorityOrder.firstIndex(of: targetUID) else { return }
+        var next = outputPriorityOrder
+        let item = next.remove(at: fromIdx)
+        next.insert(item, at: toIdx)
+        outputPriorityOrder = next
+        if autoSwitchPreferredDevices { applyPreferredOutputPriorityNow() }
+    }
+
+    public func removeOutputFromPriority(_ uid: String) {
+        outputPriorityOrder.removeAll { $0 == uid }
+        if autoSwitchPreferredDevices { applyPreferredOutputPriorityNow() }
+    }
+
+    public func moveInputPriorityUp(_ uid: String) {
+        inputPriorityOrder = DropletPreferredDeviceResolver.moveUp(uid, in: inputPriorityOrder)
+        if autoSwitchPreferredDevices { applyPreferredInputPriorityNow() }
+    }
+
+    public func moveInputPriorityDown(_ uid: String) {
+        inputPriorityOrder = DropletPreferredDeviceResolver.moveDown(uid, in: inputPriorityOrder)
+        if autoSwitchPreferredDevices { applyPreferredInputPriorityNow() }
+    }
+
+    public func reorderInputPriority(moving draggedUID: String, before targetUID: String) {
+        guard draggedUID != targetUID,
+              let fromIdx = inputPriorityOrder.firstIndex(of: draggedUID),
+              let toIdx = inputPriorityOrder.firstIndex(of: targetUID) else { return }
+        var next = inputPriorityOrder
+        let item = next.remove(at: fromIdx)
+        next.insert(item, at: toIdx)
+        inputPriorityOrder = next
+        if autoSwitchPreferredDevices { applyPreferredInputPriorityNow() }
+    }
+
+    public func removeInputFromPriority(_ uid: String) {
+        inputPriorityOrder.removeAll { $0 == uid }
+        if autoSwitchPreferredDevices { applyPreferredInputPriorityNow() }
+    }
+
+    public func applyPreferredOutputPriorityNow() {
+        guard autoSwitchPreferredDevices, !isApplyingPreferredSwitch else { return }
+        guard let winner = DropletPreferredDeviceResolver.resolveHighestPriority(
+            autoSwitchEnabled: true,
+            priorityOrder: outputPriorityOrder,
+            connectedDevices: outputDevices,
+            isAlive: { [self] id in isDeviceAlive(id) }
+        ) else { return }
+
+        let needsDefaultSwitch = winner.uid != activeOutputUID
+        let globalDisconnected = globalMasterDeviceUID.map { uid in
+            !outputDevices.contains(where: { $0.uid == uid })
+        } ?? false
+
+        guard needsDefaultSwitch || globalDisconnected else { return }
+
+        isApplyingPreferredSwitch = true
+        defer { isApplyingPreferredSwitch = false }
+
+        if needsDefaultSwitch {
+            setSystemDefaultDevice(winner.deviceID, isInput: false)
+            activeOutputUID = winner.uid
+        }
+        if globalDisconnected || globalMasterDeviceUID == nil {
+            globalMasterDeviceUID = winner.uid
+        }
+        rerouteGlobalMasterApps()
+        host?.log.info("Preferred output auto-switched to \(winner.name)")
+    }
+
+    public func applyPreferredInputPriorityNow() {
+        guard autoSwitchPreferredDevices, !isApplyingPreferredSwitch else { return }
+        guard let winner = DropletPreferredDeviceResolver.resolveHighestPriority(
+            autoSwitchEnabled: true,
+            priorityOrder: inputPriorityOrder,
+            connectedDevices: inputDevices,
+            isAlive: { [self] id in isDeviceAlive(id) }
+        ) else { return }
+
+        guard winner.uid != activeInputUID else { return }
+
+        isApplyingPreferredSwitch = true
+        defer { isApplyingPreferredSwitch = false }
+
+        setSystemDefaultDevice(winner.deviceID, isInput: true)
+        activeInputUID = winner.uid
+        host?.log.info("Preferred input auto-switched to \(winner.name)")
+    }
+
+    // MARK: - CoreAudio Tap Helpers
+
+    private func effectiveGain(for app: DropletAudioApp) -> Double {
+        let targetUID = app.routedDeviceUID ?? resolvedGlobalMasterUID
+        let deviceBoost = deviceBoostMultipliers[targetUID] ?? 1.0
+        return min(app.gain * deviceBoost, 2.0)
+    }
+
+    private func syncTapGainsForDevice(_ deviceUID: String) {
+        for app in apps {
+            let targetUID = app.routedDeviceUID ?? resolvedGlobalMasterUID
+            if targetUID == deviceUID {
+                let tap = ensureTapIfNeeded(for: app)
+                tap?.gain = Float(effectiveGain(for: app))
+            }
+        }
+    }
+
+    private func ensureTapIfNeeded(for app: DropletAudioApp, forceForSpectrum: Bool = false) -> DropletCoreAudioTap? {
+        if let existing = taps[app.id] {
+            return existing
+        }
+        let targetUID = app.routedDeviceUID ?? resolvedGlobalMasterUID
+        guard !targetUID.isEmpty, !app.processObjectIDs.isEmpty else { return nil }
+
+        let needsProcessing =
+            forceForSpectrum
+            || abs(app.gain - 1.0) > 0.005
+            || app.isMuted
+            || isGlobalMuted
+            || app.routedDeviceUID != nil
+            || (app.eq.isEnabled && (abs(app.eq.lowDB) > 0.05 || abs(app.eq.midDB) > 0.05 || abs(app.eq.highDB) > 0.05))
+            || (deviceBoostMultipliers[targetUID] ?? 1.0) > 1.005
+
+        guard needsProcessing else { return nil }
+
+        let tap = DropletCoreAudioTap(
+            pid: app.id,
+            processObjectIDs: app.processObjectIDs,
+            targetDeviceUID: targetUID
+        )
+        tap.gain = Float(effectiveGain(for: app))
+        tap.isMuted = isGlobalMuted || app.isMuted
+        tap.updateEQ(app.eq)
+
+        do {
+            try tap.activate()
+            taps[app.id] = tap
+            lastTapError = nil
+            host?.log.info("Process tap active for \(app.name) (pid \(app.id)) -> \(targetUID)")
+            return tap
+        } catch {
+            lastTapError = "\(app.name): \(error.localizedDescription)"
+            host?.log.error("Process tap activation failed for \(app.name): \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func rerouteGlobalMasterApps() {
+        let masterUID = resolvedGlobalMasterUID
+        guard !masterUID.isEmpty else { return }
+        for app in apps where app.routedDeviceUID == nil {
+            if let tap = taps[app.id] {
+                try? tap.switchDevice(to: masterUID)
+            }
+        }
+    }
+
+    // MARK: - CoreAudio Hardware Enumeration
+
+    public func refreshAllDevices(triggerPreferredSwitch: Bool) {
+        let allIDs = readAllAudioDeviceIDs()
+        var nextOutputs: [DropletAudioDevice] = []
+        var nextInputs: [DropletAudioDevice] = []
+
+        for deviceID in allIDs {
+            guard isDeviceAlive(deviceID),
+                  let uid = readDeviceUID(deviceID),
+                  !Self.isInternalVirtualDeviceUID(uid) else { continue }
+
+            let name = readDeviceName(deviceID) ?? uid
+            let transport = readDeviceTransportType(deviceID)
+            let isBuiltIn = transport == kAudioDeviceTransportTypeBuiltIn
+            let isBluetooth = transport == kAudioDeviceTransportTypeBluetooth
+                || transport == kAudioDeviceTransportTypeBluetoothLE
+            let lowered = name.lowercased()
+            let isHeadphones = isBluetooth
+                || lowered.contains("headphone")
+                || lowered.contains("airpods")
+                || lowered.contains("edifier")
+                || lowered.contains("buds")
+                || lowered.contains("earpods")
+                || lowered.contains("sony wh")
+                || lowered.contains("bose")
+
+            if streamChannelCount(deviceID: deviceID, isInput: false) > 0 {
+                let hwVol = Double(readHardwareVolume(deviceID: deviceID, isInput: false))
+                let boost = deviceBoostMultipliers[uid] ?? 1.0
+                let effectiveVol = hwVol >= 0.995 ? max(hwVol, boost) : hwVol
+                let muted = readHardwareMute(deviceID: deviceID, isInput: false)
+                nextOutputs.append(
+                    DropletAudioDevice(
+                        deviceID: deviceID,
+                        uid: uid,
+                        name: name,
+                        isInput: false,
+                        isBuiltIn: isBuiltIn,
+                        isHeadphones: isHeadphones,
+                        isBluetooth: isBluetooth,
+                        volume: effectiveVol,
+                        isMuted: muted
+                    )
+                )
+                knownOutputNames[uid] = name
+            }
+
+            if streamChannelCount(deviceID: deviceID, isInput: true) > 0 {
+                let hwVol = Double(readHardwareVolume(deviceID: deviceID, isInput: true))
+                let muted = readHardwareMute(deviceID: deviceID, isInput: true)
+                nextInputs.append(
+                    DropletAudioDevice(
+                        deviceID: deviceID,
+                        uid: uid,
+                        name: name,
+                        isInput: true,
+                        isBuiltIn: isBuiltIn,
+                        isHeadphones: isHeadphones,
+                        isBluetooth: isBluetooth,
+                        volume: hwVol,
+                        isMuted: muted
+                    )
+                )
+                knownInputNames[uid] = name
+            }
+        }
+
+        outputDevices = nextOutputs
+        inputDevices = nextInputs
+
+        let defOutID = readDefaultDeviceID(isInput: false)
+        if let uid = nextOutputs.first(where: { $0.deviceID == defOutID })?.uid {
+            activeOutputUID = uid
+        } else if let first = nextOutputs.first?.uid {
+            activeOutputUID = first
+        }
+
+        if let master = nextOutputs.first(where: { $0.uid == resolvedGlobalMasterUID }) {
+            isGlobalMuted = master.isMuted
+        }
+
+        let defInID = readDefaultDeviceID(isInput: true)
+        if let uid = nextInputs.first(where: { $0.deviceID == defInID })?.uid {
+            activeInputUID = uid
+        } else if let first = nextInputs.first?.uid {
+            activeInputUID = first
+        }
+        if let activeInput = nextInputs.first(where: { $0.uid == activeInputUID }) {
+            isMicMuted = activeInput.isMuted
+        }
+
+        // Seed priority orders on first launch if empty
+        if outputPriorityOrder.isEmpty && !nextOutputs.isEmpty {
+            outputPriorityOrder = nextOutputs.map(\.uid)
+        }
+        if inputPriorityOrder.isEmpty && !nextInputs.isEmpty {
+            inputPriorityOrder = nextInputs.map(\.uid)
+        }
+
+        reinstallDeviceVolumeListeners()
+
+        if triggerPreferredSwitch && autoSwitchPreferredDevices {
+            applyPreferredOutputPriorityNow()
+            applyPreferredInputPriorityNow()
+        }
+    }
+
+    public func refreshAudioApps() {
+        let processObjects = readAudioProcessObjectList()
+        var groupedByParentPID: [pid_t: [AudioObjectID]] = [:]
+
+        for objID in processObjects {
+            guard isProcessRunningAudio(objID),
+                  let rawPID = readProcessPID(objID),
+                  rawPID > 0 else { continue }
+
+            // Skip Droppy itself / system daemons without UI
+            if rawPID == getpid() { continue }
+            let resolvedPID = resolveParentAppPID(for: rawPID)
+            if resolvedPID == getpid() { continue }
+            groupedByParentPID[resolvedPID, default: []].append(objID)
+        }
+
+        var nextApps: [DropletAudioApp] = []
+        let activePIDs = Set(groupedByParentPID.keys)
+
+        // Tear down taps for exited apps
+        for (pid, tap) in taps where !activePIDs.contains(pid) {
+            tap.invalidate()
+            taps.removeValue(forKey: pid)
+        }
+
+        let existingByPID = Dictionary(uniqueKeysWithValues: apps.map { ($0.id, $0) })
+
+        for (pid, objectIDs) in groupedByParentPID {
+            let running = NSRunningApplication(processIdentifier: pid)
+            let name = running?.localizedName ?? processName(for: pid) ?? "App \(pid)"
+            let bundleID = running?.bundleIdentifier
+            let persistenceID = bundleID ?? name
+            let icon = running?.icon ?? NSImage(systemSymbolName: "app.fill", accessibilityDescription: name) ?? NSImage()
+
+            let prior = existingByPID[pid]
+            let gain = prior?.gain ?? savedAppGains[persistenceID] ?? 1.0
+            let muted = prior?.isMuted ?? savedAppMutes[persistenceID] ?? false
+            let route = prior?.routedDeviceUID ?? savedAppRoutes[persistenceID]
+            let eq = prior?.eq ?? savedAppEQ[persistenceID] ?? defaultEQPreset.eq
+            let spectrum = prior?.spectrum ?? DropletThreeBandEQ.idleSpectrum
+
+            let app = DropletAudioApp(
+                id: pid,
+                processObjectIDs: objectIDs,
+                persistenceID: persistenceID,
+                name: name,
+                bundleID: bundleID,
+                icon: icon,
+                gain: gain,
+                isMuted: muted,
+                routedDeviceUID: route,
+                eq: eq,
+                spectrum: spectrum
+            )
+            nextApps.append(app)
+            // Rebuild tap if the app spawned new audio helper process objects (e.g. browser tabs / media workers)
+            if let existingTap = taps[pid], Set(existingTap.processObjectIDs) != Set(objectIDs) {
+                existingTap.invalidate()
+                taps.removeValue(forKey: pid)
+            }
+            let forceSpectrum = (isEQMode && selectedEQAppID == pid)
+            _ = ensureTapIfNeeded(for: app, forceForSpectrum: forceSpectrum)
+        }
+
+        nextApps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        apps = nextApps
+
+        if let eqPID = selectedEQAppID, !nextApps.contains(where: { $0.id == eqPID }) {
+            selectedEQAppID = nil
+        }
+    }
+
+    // MARK: - Listeners & Timers
+
+    /// Builds a nonisolated CoreAudio property listener block so Swift 6 never injects a MainActor
+    /// executor check inside CoreAudio's callback trampoline.
+    private nonisolated static func makePropertyListener(
+        _ handler: @escaping @MainActor @Sendable () -> Void
+    ) -> AudioObjectPropertyListenerBlock {
+        return { _, _ in
+            Task { @MainActor in
+                handler()
+            }
+        }
+    }
+
+    private func installCoreAudioListeners() {
+        let systemObject = AudioObjectID(kAudioObjectSystemObject)
+
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let devBlock = Self.makePropertyListener { [weak self] in
+            self?.refreshAllDevices(triggerPreferredSwitch: true)
+        }
+        devicesListenerBlock = devBlock
+        AudioObjectAddPropertyListenerBlock(systemObject, &devicesAddr, DispatchQueue.main, devBlock)
+
+        var defOutAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let outBlock = Self.makePropertyListener { [weak self] in
+            self?.refreshAllDevices(triggerPreferredSwitch: false)
+        }
+        defaultOutputListenerBlock = outBlock
+        AudioObjectAddPropertyListenerBlock(systemObject, &defOutAddr, DispatchQueue.main, outBlock)
+
+        var defInAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let inBlock = Self.makePropertyListener { [weak self] in
+            self?.refreshAllDevices(triggerPreferredSwitch: false)
+        }
+        defaultInputListenerBlock = inBlock
+        AudioObjectAddPropertyListenerBlock(systemObject, &defInAddr, DispatchQueue.main, inBlock)
+
+        var procAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let procBlock = Self.makePropertyListener { [weak self] in
+            self?.refreshAudioApps()
+        }
+        processesListenerBlock = procBlock
+        AudioObjectAddPropertyListenerBlock(systemObject, &procAddr, DispatchQueue.main, procBlock)
+    }
+
+    private func removeCoreAudioListeners() {
+        let systemObject = AudioObjectID(kAudioObjectSystemObject)
+
+        if let block = devicesListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
+            devicesListenerBlock = nil
+        }
+        if let block = defaultOutputListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
+            defaultOutputListenerBlock = nil
+        }
+        if let block = defaultInputListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
+            defaultInputListenerBlock = nil
+        }
+        if let block = processesListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyProcessObjectList,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
+            processesListenerBlock = nil
+        }
+
+        clearDeviceVolumeListeners()
+    }
+
+    private func reinstallDeviceVolumeListeners() {
+        clearDeviceVolumeListeners()
+        for dev in outputDevices {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            guard AudioObjectHasProperty(dev.deviceID, &addr) else { continue }
+            let devID = dev.deviceID
+            let block = Self.makePropertyListener { [weak self] in
+                self?.syncVolumeFromHardware(deviceID: devID)
+            }
+            volumeListenerBlocks[devID] = block
+            AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+        }
+    }
+
+    private func clearDeviceVolumeListeners() {
+        for (devID, block) in volumeListenerBlocks {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+        }
+        volumeListenerBlocks.removeAll()
+    }
+
+    private func syncVolumeFromHardware(deviceID: AudioDeviceID) {
+        guard let idx = outputDevices.firstIndex(where: { $0.deviceID == deviceID }) else { return }
+        let hw = Double(readHardwareVolume(deviceID: deviceID, isInput: false))
+        let uid = outputDevices[idx].uid
+        if hw < 0.995 {
+            deviceBoostMultipliers[uid] = 1.0
+            outputDevices[idx].volume = hw
+        } else {
+            outputDevices[idx].volume = max(hw, deviceBoostMultipliers[uid] ?? 1.0)
+        }
+    }
+
+    private func startProcessMonitorTimer() {
+        processPollTimer?.invalidate()
+        processPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActivated else { return }
+                let shelfOpen = self.host?.shelf.isExpanded == true || self.host?.notchSurface.expandedState.current != nil
+                if shelfOpen {
+                    self.refreshAudioApps()
+                }
+            }
+        }
+    }
+
+    // MARK: - Persistence via host.preferences
+
+    private func loadPreferences(from prefs: DropletPreferencesService) {
+        isHydratingPreferences = true
+        defer { isHydratingPreferences = false }
+
+        autoSwitchPreferredDevices = prefs.value(forKey: PrefKey.autoSwitch, default: true)
+        outputPriorityOrder = prefs.value(forKey: PrefKey.outputPriority, default: []).filter { !Self.isInternalVirtualDeviceUID($0) }
+        inputPriorityOrder = prefs.value(forKey: PrefKey.inputPriority, default: []).filter { !Self.isInternalVirtualDeviceUID($0) }
+        knownOutputNames = prefs.value(forKey: PrefKey.outputNames, default: [:])
+        knownInputNames = prefs.value(forKey: PrefKey.inputNames, default: [:])
+        globalMasterDeviceUID = prefs.value(forKey: PrefKey.globalMaster, as: String.self)
+        isBoostMode = prefs.value(forKey: PrefKey.boostMode, default: false)
+        savedAppGains = prefs.value(forKey: PrefKey.appGains, default: [:])
+        savedAppMutes = prefs.value(forKey: PrefKey.appMutes, default: [:])
+        savedAppRoutes = prefs.value(forKey: PrefKey.appRoutes, default: [:])
+        savedAppEQ = prefs.value(forKey: PrefKey.appEQ, default: [:])
+        defaultEQPreset = prefs.value(forKey: PrefKey.defaultPreset, default: .flat)
+        softLimiterEnabled = prefs.value(forKey: PrefKey.softLimiter, default: true)
+    }
+
+    private func persistPreferences() {
+        guard !isHydratingPreferences, let prefs = host?.preferences else { return }
+        prefs.setValue(autoSwitchPreferredDevices, forKey: PrefKey.autoSwitch)
+        prefs.setValue(outputPriorityOrder, forKey: PrefKey.outputPriority)
+        prefs.setValue(inputPriorityOrder, forKey: PrefKey.inputPriority)
+        prefs.setValue(knownOutputNames, forKey: PrefKey.outputNames)
+        prefs.setValue(knownInputNames, forKey: PrefKey.inputNames)
+        prefs.setValue(globalMasterDeviceUID, forKey: PrefKey.globalMaster)
+        prefs.setValue(isBoostMode, forKey: PrefKey.boostMode)
+        prefs.setValue(savedAppGains, forKey: PrefKey.appGains)
+        prefs.setValue(savedAppMutes, forKey: PrefKey.appMutes)
+        prefs.setValue(savedAppRoutes, forKey: PrefKey.appRoutes)
+        prefs.setValue(savedAppEQ, forKey: PrefKey.appEQ)
+        prefs.setValue(defaultEQPreset, forKey: PrefKey.defaultPreset)
+        prefs.setValue(softLimiterEnabled, forKey: PrefKey.softLimiter)
+    }
+
+    /// Uses ONE shared HUD id (`aac.audio-state`) with live observed strip wing views so transitions
+    /// between Boost On/Off, Mute On/Off, and Boost <-> Mute morph smoothly in place on Droppy's spring
+    /// without ever queueing, clipping, or popping out.
+    private func presentSharedAudioHUD(
+        symbol: String,
+        symbolColor: Color,
+        trailingText: String,
+        trailingColor: Color,
+        key: String,
+        accessibilityLabel: String
+    ) {
+        guard !suppressHUD, let host else { return }
+        let nextState = AudioHUDState(
+            symbol: symbol,
+            symbolColor: symbolColor,
+            trailingText: trailingText,
+            trailingColor: trailingColor,
+            key: key
+        )
+        withAnimation(DroppyAnimation.state) {
+            hudState = nextState
+        }
+
+        let engineRef = self
+        let request = DropletHUDRequest(
+            id: "aac.audio-state",
+            duration: 1.6,
+            priority: .high,
+            accessibilityLabel: accessibilityLabel
+        ) {
+            AudioHUDLeadingWing(engine: engineRef)
+        } trailing: {
+            AudioHUDTrailingWing(engine: engineRef)
+        }
+        host.hud.present(request)
+    }
+
+    private static func isInternalVirtualDeviceUID(_ uid: String) -> Bool {
+        uid.hasPrefix("AdvancedAudioControl-")
+            || uid.hasPrefix("FineTune-")
+            || uid.hasPrefix("iordv.Droppy.")
+            || uid.contains("RealAudioAnalyzer")
+    }
+
+    // MARK: - Low-Level Public CoreAudio & sysctl Helpers
+
+    private func readAllAudioDeviceIDs() -> [AudioDeviceID] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+              size > 0 else { return [] }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var ids = Array(repeating: AudioDeviceID(kAudioObjectUnknown), count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
+            return []
+        }
+        return ids
+    }
+
+    private func readDefaultDeviceID(isInput: Bool) -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: isInput ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var devID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devID)
+        return devID
+    }
+
+    private func setSystemDefaultDevice(_ deviceID: AudioDeviceID, isInput: Bool) {
+        var devID = deviceID
+        var addr = AudioObjectPropertyAddress(
+            mSelector: isInput ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        _ = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, size, &devID)
+    }
+
+    private func isDeviceAlive(_ deviceID: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &alive) == noErr && alive != 0
+    }
+
+    private func readDeviceUID(_ deviceID: AudioDeviceID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var unmanaged: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &unmanaged) == noErr else { return nil }
+        return unmanaged?.takeRetainedValue() as String?
+    }
+
+    private func readDeviceName(_ deviceID: AudioDeviceID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var unmanaged: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &unmanaged) == noErr else { return nil }
+        return unmanaged?.takeRetainedValue() as String?
+    }
+
+    private func readDeviceTransportType(_ deviceID: AudioDeviceID) -> UInt32 {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        _ = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &transport)
+        return transport
+    }
+
+    private func streamChannelCount(deviceID: AudioDeviceID, isInput: Bool) -> Int {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: isInput ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr, size > 0 else { return 0 }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, raw) == noErr else { return 0 }
+        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    private func readHardwareVolume(deviceID: AudioDeviceID, isInput: Bool) -> Float32 {
+        let scope = isInput ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput
+        var vAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var vol: Float32 = 1.0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectHasProperty(deviceID, &vAddr),
+           AudioObjectGetPropertyData(deviceID, &vAddr, 0, nil, &size, &vol) == noErr {
+            return min(max(vol, 0), 1)
+        }
+        var chAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: scope,
+            mElement: 1
+        )
+        if AudioObjectHasProperty(deviceID, &chAddr),
+           AudioObjectGetPropertyData(deviceID, &chAddr, 0, nil, &size, &vol) == noErr {
+            return min(max(vol, 0), 1)
+        }
+        return 1.0
+    }
+
+    private func setHardwareVolume(deviceID: AudioDeviceID, isInput: Bool, scalar: Float32) {
+        let scope = isInput ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput
+        var clamped = min(max(scalar, 0), 1)
+        let size = UInt32(MemoryLayout<Float32>.size)
+
+        var vAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(deviceID, &vAddr) {
+            _ = AudioObjectSetPropertyData(deviceID, &vAddr, 0, nil, size, &clamped)
+            return
+        }
+        for ch: UInt32 in [1, 2] {
+            var chAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: scope,
+                mElement: ch
+            )
+            if AudioObjectHasProperty(deviceID, &chAddr) {
+                _ = AudioObjectSetPropertyData(deviceID, &chAddr, 0, nil, size, &clamped)
+            }
+        }
+    }
+
+    private func readHardwareMute(deviceID: AudioDeviceID, isInput: Bool) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: isInput ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceID, &addr) else { return false }
+        var muted: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &muted) == noErr && muted != 0
+    }
+
+    private func setHardwareMute(deviceID: AudioDeviceID, isInput: Bool, muted: Bool) {
+        let scope = isInput ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput
+        var val: UInt32 = muted ? 1 : 0
+        let size = UInt32(MemoryLayout<UInt32>.size)
+
+        var mainAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var settable: DarwinBoolean = false
+        if AudioObjectHasProperty(deviceID, &mainAddr),
+           AudioObjectIsPropertySettable(deviceID, &mainAddr, &settable) == noErr,
+           settable.boolValue,
+           AudioObjectSetPropertyData(deviceID, &mainAddr, 0, nil, size, &val) == noErr {
+            return
+        }
+
+        // Try per-channel mute for devices without master mute (e.g. certain USB DACs / Bluetooth headsets)
+        var appliedChannelMute = false
+        for ch: UInt32 in [1, 2] {
+            var chAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: scope,
+                mElement: ch
+            )
+            var chSettable: DarwinBoolean = false
+            if AudioObjectHasProperty(deviceID, &chAddr),
+               AudioObjectIsPropertySettable(deviceID, &chAddr, &chSettable) == noErr,
+               chSettable.boolValue,
+               AudioObjectSetPropertyData(deviceID, &chAddr, 0, nil, size, &val) == noErr {
+                appliedChannelMute = true
+            }
+        }
+        if appliedChannelMute { return }
+
+        // Fallback for devices that don't expose kAudioDevicePropertyMute: drop/restore scalar volume
+        if muted {
+            let current = readHardwareVolume(deviceID: deviceID, isInput: isInput)
+            if current > 0.001 {
+                preMuteVolumes[deviceID] = current
+            }
+            setHardwareVolume(deviceID: deviceID, isInput: isInput, scalar: 0.0)
+        } else if let restored = preMuteVolumes.removeValue(forKey: deviceID) {
+            setHardwareVolume(deviceID: deviceID, isInput: isInput, scalar: restored)
+        }
+    }
+
+    private func readAudioProcessObjectList() -> [AudioObjectID] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+              size > 0 else { return [] }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var list = Array(repeating: AudioObjectID(kAudioObjectUnknown), count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &list) == noErr else {
+            return []
+        }
+        return list
+    }
+
+    private func isProcessRunningAudio(_ objectID: AudioObjectID) -> Bool {
+        var outAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectHasProperty(objectID, &outAddr),
+           AudioObjectGetPropertyData(objectID, &outAddr, 0, nil, &size, &running) == noErr {
+            return running != 0
+        }
+        var anyAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunning,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectGetPropertyData(objectID, &anyAddr, 0, nil, &size, &running) == noErr {
+            return running != 0
+        }
+        return false
+    }
+
+    private func readProcessPID(_ objectID: AudioObjectID) -> pid_t? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pid: pid_t = 0
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        guard AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &pid) == noErr, pid > 0 else { return nil }
+        return pid
+    }
+
+    /// Walks up helper-process ancestors using public `sysctl` (`KERN_PROC_PID`) until finding the user-facing GUI app.
+    private func resolveParentAppPID(for pid: pid_t) -> pid_t {
+        var current = pid
+        for _ in 0..<6 {
+            if let app = NSRunningApplication(processIdentifier: current),
+               app.activationPolicy == .regular {
+                return current
+            }
+            guard let parent = parentPID(of: current), parent > 1, parent != current else { break }
+            current = parent
+        }
+        return pid
+    }
+
+    private func parentPID(of pid: pid_t) -> pid_t? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        let result = sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0)
+        guard result == 0 else { return nil }
+        return info.kp_eproc.e_ppid
+    }
+
+    private func processName(for pid: pid_t) -> String? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0 else { return nil }
+        let name = withUnsafePointer(to: &info.kp_proc.p_comm) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) {
+                String(cString: $0)
+            }
+        }
+        return name.isEmpty ? nil : name
+    }
+
+    // MARK: - Preview Fixtures (Non-Interactive Harness / Settings Previews Only)
+
+    public static let previewOutputDevices: [DropletAudioDevice] = [
+        DropletAudioDevice(
+            deviceID: 101,
+            uid: "preview-macbook-speakers",
+            name: "MacBook Pro Speaker",
+            isInput: false,
+            isBuiltIn: true,
+            isHeadphones: false,
+            isBluetooth: false,
+            volume: 1.0,
+            isMuted: false
+        ),
+        DropletAudioDevice(
+            deviceID: 102,
+            uid: "preview-edifier-w60",
+            name: "EDIFIER W60",
+            isInput: false,
+            isBuiltIn: false,
+            isHeadphones: true,
+            isBluetooth: true,
+            volume: 0.60,
+            isMuted: false
+        )
+    ]
+
+    public static let previewInputDevices: [DropletAudioDevice] = [
+        DropletAudioDevice(
+            deviceID: 201,
+            uid: "preview-macbook-mic",
+            name: "MacBook Pro Microphone",
+            isInput: true,
+            isBuiltIn: true,
+            isHeadphones: false,
+            isBluetooth: false,
+            volume: 0.80,
+            isMuted: false
+        )
+    ]
+
+    public static var previewApps: [DropletAudioApp] {
+        [
+            DropletAudioApp(
+                id: 9001,
+                processObjectIDs: [],
+                persistenceID: "net.whatsapp.WhatsApp",
+                name: "WhatsApp",
+                bundleID: "net.whatsapp.WhatsApp",
+                icon: makePreviewAppBadge(symbol: "phone.bubble.fill", color: NSColor(red: 0.14, green: 0.82, blue: 0.36, alpha: 1)),
+                gain: 0.85,
+                isMuted: false,
+                routedDeviceUID: "preview-macbook-speakers",
+                eq: DropletThreeBandEQ(lowDB: 3.5, midDB: -1.5, highDB: 4.0)
+            ),
+            DropletAudioApp(
+                id: 9002,
+                processObjectIDs: [],
+                persistenceID: "com.spotify.client",
+                name: "Spotify",
+                bundleID: "com.spotify.client",
+                icon: makePreviewAppBadge(symbol: "music.note", color: NSColor(red: 0.11, green: 0.73, blue: 0.33, alpha: 1)),
+                gain: 0.75,
+                isMuted: false,
+                routedDeviceUID: nil,
+                eq: DropletThreeBandEQ(lowDB: 2.0, midDB: 0.0, highDB: 1.5)
+            ),
+            DropletAudioApp(
+                id: 9003,
+                processObjectIDs: [],
+                persistenceID: "com.hnc.Discord",
+                name: "Discord",
+                bundleID: "com.hnc.Discord",
+                icon: makePreviewAppBadge(symbol: "headphones", color: NSColor(red: 0.35, green: 0.40, blue: 0.95, alpha: 1)),
+                gain: 0.75,
+                isMuted: false,
+                routedDeviceUID: "preview-edifier-w60",
+                eq: .flat
+            )
+        ]
+    }
+
+    private static func makePreviewAppBadge(symbol: String, color: NSColor) -> NSImage {
+        let size = NSSize(width: 24, height: 24)
+        let image = NSImage(size: size, flipped: false) { rect in
+            color.setFill()
+            NSBezierPath(ovalIn: rect).fill()
+            if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 12, weight: .bold)) {
+                let target = NSRect(x: 5, y: 5, width: 14, height: 14)
+                sym.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1)
+                NSColor.white.set()
+                target.fill(using: .sourceAtop)
+            }
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+}
