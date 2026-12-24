@@ -56,13 +56,19 @@ struct AudioHUDTrailingWing: View {
 }
 
 /// Unified expanded card sitting cleanly below the notch:
-/// Top state text in muted grey (12.5pt) + Bottom device name in large bold white (14.5pt) + right semantic glyph.
+/// Left semantic glyph + right 2-line text (muted grey state on top, large bold white device name below).
 struct AudioHUDExpandedCard: View {
     @ObservedObject var engine: DropletAudioEngine
 
     var body: some View {
         let state = engine.hudState
         HStack(alignment: .center, spacing: 12) {
+            Image(systemName: state.symbol)
+                .font(.system(size: 25, weight: .semibold))
+                .foregroundStyle(state.symbolColor)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 34, height: 34, alignment: .center)
+
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: state.expandedStateText)
                     .font(.system(size: 12.5, weight: .medium))
@@ -79,16 +85,172 @@ struct AudioHUDExpandedCard: View {
             .id(state.key)
             .transition(DroppyTransition.compactContent)
             .frame(maxWidth: .infinity, alignment: .leading)
-
-            Image(systemName: state.symbol)
-                .font(.system(size: 25, weight: .semibold))
-                .foregroundStyle(state.symbolColor)
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: 34, height: 34, alignment: .center)
         }
         .padding(.horizontal, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .animation(DroppyAnimation.state, value: engine.hudState)
+    }
+}
+
+/// Droppy-style 16-segment volume HUD for the focused app, replacing the volume speaker glyph
+/// with the focused app's icon on the left and supporting smooth 0–100% and 0–200% Boost scaling.
+struct FocusedAppVolumeHUDSliderView: View {
+    @ObservedObject var engine: DropletAudioEngine
+    @State private var dragGain: Double? = nil
+
+    private let segmentCount = 16
+    private let segmentGap: CGFloat = 2
+    private let barHeight: CGFloat = 6
+
+    var body: some View {
+        if let state = engine.focusedAppHUDState {
+            let displayedGain = dragGain ?? state.gain
+            let isMuted = displayedGain <= 0.001
+            let isBoostMode = state.isBoostMode
+            let sliderFraction = DropletBoostScaler.sliderPosition(forGain: isMuted ? 0 : displayedGain, boostMode: isBoostMode)
+            let isBoostedOver100 = isBoostMode && DropletBoostScaler.isBoosted(displayedGain) && !isMuted
+            let standardFillFraction = isBoostedOver100 ? DropletBoostScaler.midpointPosition : sliderFraction
+            let boostedHalfFraction = isBoostedOver100
+                ? min(max((sliderFraction - DropletBoostScaler.midpointPosition) * 2.0, 0), 1)
+                : 0
+            let barAnimation: Animation? = {
+                if dragGain != nil { return nil }
+                switch engine.sliderBarAnimationSpeed {
+                case .turtle: return .easeOut(duration: 0.20)
+                case .human: return .easeOut(duration: 0.08)
+                case .cheetah: return .easeOut(duration: 0.045)
+                case .eagle: return nil
+                }
+            }()
+
+            HStack(alignment: .center, spacing: 14) {
+                Image(nsImage: state.appIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 26, height: 26)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .opacity(isMuted ? 0.55 : 1.0)
+                    .overlay(alignment: .bottomTrailing) {
+                        if isMuted {
+                            Image(systemName: "speaker.slash.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(AudioMixerPalette.muteRed)
+                                .padding(2)
+                                .background(Circle().fill(Color.black))
+                                .offset(x: 3, y: 3)
+                        }
+                    }
+                    .animation(DroppyAnimation.state, value: isMuted)
+
+                GeometryReader { geo in
+                    let totalWidth = max(geo.size.width, 1)
+                    let midX = totalWidth * DropletBoostScaler.midpointPosition
+
+                    ZStack(alignment: .leading) {
+                        // Base segmented track + GPU-scaled fills masked to 16 Droppy-style capsule segments
+                        ZStack(alignment: .leading) {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.22))
+
+                            // Subtle amber boost zone tint on the right half when Boost Mode is active
+                            if isBoostMode {
+                                Rectangle()
+                                    .fill(AudioMixerPalette.boostAmber.opacity(0.22))
+                                    .frame(width: totalWidth * 0.5)
+                                    .offset(x: midX)
+                            }
+
+                            // Crisp white standard fill (0–100%)
+                            Rectangle()
+                                .fill(Color.white)
+                                .scaleEffect(x: max(standardFillFraction, 0.0001), y: 1, anchor: .leading)
+                                .opacity(standardFillFraction > 0.0005 ? 1 : 0)
+                                .animation(barAnimation, value: standardFillFraction)
+                                .animation(barAnimation, value: isBoostMode)
+
+                            // Vibrant amber boosted fill (100–200%)
+                            Rectangle()
+                                .fill(AudioMixerPalette.boostAmber)
+                                .frame(width: totalWidth * 0.5)
+                                .scaleEffect(x: max(boostedHalfFraction, 0.0001), y: 1, anchor: .leading)
+                                .offset(x: midX)
+                                .opacity(isBoostedOver100 ? 1 : 0)
+                                .animation(barAnimation, value: boostedHalfFraction)
+                                .animation(barAnimation, value: isBoostedOver100)
+                        }
+                        .frame(height: barHeight)
+                        .mask {
+                            HStack(spacing: segmentGap) {
+                                ForEach(0..<segmentCount, id: \.self) { _ in
+                                    Rectangle().fill(Color.black)
+                                }
+                            }
+                            .clipShape(Capsule(style: .continuous))
+                        }
+
+                        // Subtle 100% midpoint tick between segment 8 and segment 9 when Boost Mode is active
+                        if isBoostMode {
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.92))
+                                .frame(width: 1.5, height: barHeight + 4)
+                                .offset(x: midX - 0.75)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let raw = min(max(Double(value.location.x / totalWidth), 0), 1)
+                                let snapped = raw < 0.015 ? 0 : (raw > 0.985 ? 1 : raw)
+                                let nextGain = DropletBoostScaler.gain(forSliderPosition: snapped, boostMode: isBoostMode)
+                                dragGain = nextGain
+                                engine.previewAppVolume(pid: state.appPID, gain: nextGain)
+                            }
+                            .onEnded { value in
+                                let raw = min(max(Double(value.location.x / totalWidth), 0), 1)
+                                let snapped = raw < 0.015 ? 0 : (raw > 0.985 ? 1 : raw)
+                                let finalGain = DropletBoostScaler.gain(forSliderPosition: snapped, boostMode: isBoostMode)
+                                dragGain = nil
+                                engine.setFocusedAppVolumeFromHUD(pid: state.appPID, gain: finalGain)
+                            }
+                    )
+                }
+                .frame(height: 24)
+            }
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        }
+    }
+}
+
+/// Compact strip fallback for the focused-app volume HUD request.
+struct FocusedAppVolumeHUDCompactStrip: View {
+    @ObservedObject var engine: DropletAudioEngine
+
+    var body: some View {
+        if let state = engine.focusedAppHUDState {
+            let percent = Int((min(max(state.gain, 0), DropletBoostScaler.boostMax) * 100).rounded())
+            let color: Color = percent == 0
+                ? AudioMixerPalette.muteRed
+                : (percent > 100 ? AudioMixerPalette.boostAmber : .white)
+
+            HStack(spacing: DroppyLiveActivityMetrics.contentSpacing) {
+                Image(nsImage: state.appIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 15, height: 15)
+                    .clipShape(RoundedRectangle(cornerRadius: 3.5, style: .continuous))
+                Spacer(minLength: 0)
+                Text("\(percent)%")
+                    .font(.system(size: DroppyLiveActivityMetrics.labelFontSize, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+            }
+        }
     }
 }
 

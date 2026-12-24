@@ -9,6 +9,7 @@
 import AppKit
 import AudioToolbox
 import Combine
+import CoreGraphics
 import Darwin
 @_weakLinked import DroppyKit
 import Foundation
@@ -145,6 +146,24 @@ public final class DropletAudioEngine: ObservableObject {
         key: "init"
     )
 
+    /// Live state for the Droppy-style segmented slider HUD shown when adjusting the focused app's volume.
+    public struct FocusedAppVolumeHUDState: Equatable {
+        public let appPID: pid_t
+        public let appName: String
+        public let appIcon: NSImage
+        public let gain: Double
+        public let isBoostMode: Bool
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.appPID == rhs.appPID
+                && lhs.appName == rhs.appName
+                && abs(lhs.gain - rhs.gain) < 0.0005
+                && lhs.isBoostMode == rhs.isBoostMode
+        }
+    }
+
+    @Published public private(set) var focusedAppHUDState: FocusedAppVolumeHUDState? = nil
+
     /// Transient compact notification rendered directly inside the Live Activity surface so compact
     /// notifications (`Muted`, `Unmuted`, `Boost On`, `Boost Off`, `Global`) share the exact tight
     /// Live Activity width with zero size jump or handoff flicker.
@@ -249,7 +268,11 @@ public final class DropletAudioEngine: ObservableObject {
         didSet {
             guard oldValue != isBoostMode else { return }
             persistPreferences()
-            presentBoostHUD(enabled: isBoostMode)
+            if suppressNextBoostHUD {
+                suppressNextBoostHUD = false
+            } else {
+                presentBoostHUD(enabled: isBoostMode)
+            }
         }
     }
     @Published public var selectedEQTarget: EQTarget? = nil {
@@ -333,6 +356,14 @@ public final class DropletAudioEngine: ObservableObject {
             persistPreferences()
         }
     }
+    /// Allows the Increase Focused App Volume shortcut to automatically enable 200% Boost Mode
+    /// once the focused app is already at 100%. Decreasing volume never disables Boost Mode.
+    @Published public var allowBoostOnFocusedAppVolumeShortcut: Bool = true {
+        didSet {
+            guard oldValue != allowBoostOnFocusedAppVolumeShortcut else { return }
+            persistPreferences()
+        }
+    }
 
     public enum ControlTab: String, CaseIterable, Sendable {
         case output
@@ -380,6 +411,7 @@ public final class DropletAudioEngine: ObservableObject {
     private var isHydratingPreferences = false
     private var isApplyingPreferredSwitch = false
     private var suppressHUD = true
+    private var suppressNextBoostHUD = false
 
     private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
@@ -402,6 +434,12 @@ public final class DropletAudioEngine: ObservableObject {
     private var persistDebounceTask: Task<Void, Never>?
     private var transientCompactActivityTask: Task<Void, Never>?
     private var compactHUDFallbackTask: Task<Void, Never>?
+    private var focusedAppVolumeRepeatTask: Task<Void, Never>?
+    private var lastFocusedShortcutHostTriggerTime: CFAbsoluteTime = 0
+    private var lastFocusedShortcutStepTime: CFAbsoluteTime = 0
+    private var lastFocusedShortcutDirection: Bool = true
+    private var lastFocusedHUDPresentTime: CFAbsoluteTime = 0
+    private var lastFocusedHUDPID: pid_t = 0
     private var workspaceActivationObserver: NSObjectProtocol?
     private var activeAutoInputOverrideAppID: String? = nil
     private var preAppOverrideInputUID: String? = nil
@@ -444,6 +482,7 @@ public final class DropletAudioEngine: ObservableObject {
         static let masterEQ = "audio.masterEQ"
         static let defaultPreset = "audio.defaultEQPreset"
         static let softLimiter = "audio.softLimiter"
+        static let focusedAppShortcutBoost = "audio.focusedAppShortcutBoost"
         static let liveActivityEnabled = "liveActivity.enabled"
         static let liveActivityStyle = "liveActivity.style"
         static let liveActivityPersistentMute = "liveActivity.persistentMute"
@@ -554,6 +593,8 @@ public final class DropletAudioEngine: ObservableObject {
         tapRetryTask = nil
         appRefreshCoalesceTask?.cancel()
         appRefreshCoalesceTask = nil
+        focusedAppVolumeRepeatTask?.cancel()
+        focusedAppVolumeRepeatTask = nil
         clearTransientCompactActivity()
         flushPreferencesNow()
         if let observer = workspaceActivationObserver {
@@ -1090,6 +1131,302 @@ public final class DropletAudioEngine: ObservableObject {
         let tap = ensureTapIfNeeded(for: apps[idx])
         tap?.isMuted = isGlobalMuted || apps[idx].isMuted
         persistPreferences()
+    }
+
+    /// Default macOS volume increment: 1/16th (6.25%, one segment on the 16-segment volume slider).
+    public static let macVolumeStep: Double = 1.0 / 16.0
+
+    /// Handles Increase/Decrease Focused App Volume shortcuts with dual click/hold ergonomics:
+    /// - **Rapid clicking (tap-tap-tap)**: every release → re-press fires a `6.25%` step immediately
+    ///   with zero pause (even faster than host shortcut debounce).
+    /// - **Press & hold**: fires 1 step immediately, waits through a short initial pause (`360ms`)
+    ///   so volumes never spiral out of control, then repeats smoothly (`70ms` per segment) while held
+    ///   with a brief detent at `100%` before crossing into Boost.
+    public func handleFocusedAppVolumeShortcut(shortcutID: String, isIncrease: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lastFocusedShortcutHostTriggerTime = now
+
+        // Deduplicate if our rapid-click rising-edge watcher already fired this exact press < 45ms ago
+        let alreadyHandledByEdgeWatcher = (isIncrease == lastFocusedShortcutDirection)
+            && (now - lastFocusedShortcutStepTime) < 0.045
+        if !alreadyHandledByEdgeWatcher {
+            let step = isIncrease ? Self.macVolumeStep : -Self.macVolumeStep
+            let result = adjustFocusedAppVolumeDetailed(delta: step)
+            lastFocusedShortcutStepTime = now
+            lastFocusedShortcutDirection = isIncrease
+            guard result.matchedApp else { return }
+        }
+
+        startFocusedAppShortcutWatcher(activeShortcutID: shortcutID, isIncrease: isIncrease)
+    }
+
+    private func startFocusedAppShortcutWatcher(activeShortcutID: String, isIncrease: Bool) {
+        focusedAppVolumeRepeatTask?.cancel()
+        focusedAppVolumeRepeatTask = nil
+
+        let incShortcut = host?.shortcuts.currentShortcut(id: "increase-focused-app-volume")
+        let decShortcut = host?.shortcuts.currentShortcut(id: "decrease-focused-app-volume")
+        guard incShortcut != nil || decShortcut != nil else { return }
+
+        let relevantMods: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+
+        func isBindingHeld(_ shortcut: DropletKeyboardShortcut?) -> Bool {
+            guard let shortcut else { return false }
+            guard CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(shortcut.keyCode)) else {
+                return false
+            }
+            let required = NSEvent.ModifierFlags(rawValue: shortcut.modifiers).intersection(relevantMods)
+            let current = NSEvent.modifierFlags.intersection(relevantMods)
+            return current.contains(required)
+        }
+
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let initialIncHeld = isIncrease && isBindingHeld(incShortcut)
+        let initialDecHeld = !isIncrease && isBindingHeld(decShortcut)
+
+        focusedAppVolumeRepeatTask = Task { @MainActor [weak self] in
+            var incWasHeld = initialIncHeld
+            var decWasHeld = initialDecHeld
+            var activeHoldIsIncrease: Bool? = initialIncHeld ? true : (initialDecHeld ? false : nil)
+            var holdStartTime: CFAbsoluteTime = startTime
+            var lastRepeatTime: CFAbsoluteTime = startTime
+            var lastActivityTime: CFAbsoluteTime = startTime
+            var holdStepCount = 0
+            var hundredDetentUntil: CFAbsoluteTime = 0
+
+            // Stay alive briefly (up to 1.6s after last activity) at ~60Hz to catch rapid clicks
+            // cleanly with zero pause AND handle smooth hold-to-repeat after the initial pause.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                guard !Task.isCancelled, let self, self.isActivated else { return }
+
+                let now = CFAbsoluteTimeGetCurrent()
+                let incHeld = isBindingHeld(incShortcut)
+                let decHeld = isBindingHeld(decShortcut)
+
+                // 1. Detect fresh click (rising edge: released -> pressed again) -> instant step, ZERO pause!
+                let incRisingEdge = incHeld && !incWasHeld
+                let decRisingEdge = decHeld && !decWasHeld
+
+                if incRisingEdge || decRisingEdge {
+                    let edgeIsIncrease = incRisingEdge
+                    let edgeTime = now
+                    // Yield 12ms so if Droppy's host shortcut callback already delivers this press,
+                    // we avoid double-stepping while remaining completely imperceptible (<1 frame).
+                    try? await Task.sleep(nanoseconds: 12_000_000)
+                    guard !Task.isCancelled, self.isActivated else { return }
+
+                    let afterWait = CFAbsoluteTimeGetCurrent()
+                    let hostAlreadyFired = self.lastFocusedShortcutHostTriggerTime >= (edgeTime - 0.020)
+                    if !hostAlreadyFired {
+                        let step = edgeIsIncrease ? Self.macVolumeStep : -Self.macVolumeStep
+                        _ = self.adjustFocusedAppVolumeDetailed(delta: step)
+                        self.lastFocusedShortcutStepTime = afterWait
+                        self.lastFocusedShortcutDirection = edgeIsIncrease
+                    }
+
+                    incWasHeld = isBindingHeld(incShortcut)
+                    decWasHeld = isBindingHeld(decShortcut)
+                    activeHoldIsIncrease = edgeIsIncrease
+                    holdStartTime = afterWait
+                    lastRepeatTime = afterWait
+                    lastActivityTime = afterWait
+                    holdStepCount = 0
+                    hundredDetentUntil = 0
+                    continue
+                }
+
+                // 2. Detect release -> stop holding immediately, keep watcher warm briefly for rapid taps
+                if !incHeld && !decHeld {
+                    incWasHeld = false
+                    decWasHeld = false
+                    activeHoldIsIncrease = nil
+                    holdStepCount = 0
+                    hundredDetentUntil = 0
+                    if now - lastActivityTime >= 1.5 {
+                        return
+                    }
+                    continue
+                }
+
+                incWasHeld = incHeld
+                decWasHeld = decHeld
+
+                // 3. Key is continuously held -> honor the 360ms initial pause, then repeat every 70ms
+                let holdIsIncrease = activeHoldIsIncrease ?? incHeld
+                let heldDuration = now - holdStartTime
+                guard heldDuration >= 0.36 else { continue }
+                guard now >= hundredDetentUntil else { continue }
+                guard now - lastRepeatTime >= 0.070 else { continue }
+                guard holdStepCount < 40 else { return } // safety ceiling
+
+                let step = holdIsIncrease ? Self.macVolumeStep : -Self.macVolumeStep
+                let result = self.adjustFocusedAppVolumeDetailed(delta: step)
+                self.lastFocusedShortcutStepTime = now
+                self.lastFocusedShortcutDirection = holdIsIncrease
+                lastRepeatTime = now
+                lastActivityTime = now
+                holdStepCount += 1
+
+                if !result.matchedApp || result.reachedLimit {
+                    activeHoldIsIncrease = nil
+                    // Wait until released rather than spinning at the boundary
+                    hundredDetentUntil = now + 10.0
+                    continue
+                }
+
+                // Brief tactile detent at 100% while HOLDING Increase before crossing into Boost
+                if holdIsIncrease && result.justReachedHundred && self.allowBoostOnFocusedAppVolumeShortcut && !self.isBoostMode {
+                    hundredDetentUntil = now + 0.28
+                }
+            }
+        }
+    }
+
+    private struct FocusedAppAdjustResult {
+        let matchedApp: Bool
+        let justReachedHundred: Bool
+        let reachedLimit: Bool
+    }
+
+    /// Adjusts the volume of the currently focused (frontmost) audio-producing application.
+    /// - Increasing (`delta > 0`): steps by `6.25%` (1/16 segment), stops cleanly at 100% first;
+    ///   if already at 100% (or above) and `allowBoostOnFocusedAppVolumeShortcut` is enabled,
+    ///   automatically enables 200% Boost Mode and continues up to 200%.
+    /// - Decreasing (`delta < 0`): lowers volume by `6.25%` down to 0% without ever disabling Boost Mode.
+    @discardableResult
+    public func adjustFocusedAppVolume(delta: Double) -> Bool {
+        adjustFocusedAppVolumeDetailed(delta: delta).matchedApp
+    }
+
+    private func adjustFocusedAppVolumeDetailed(delta: Double) -> FocusedAppAdjustResult {
+        guard delta.isFinite, delta != 0 else {
+            return FocusedAppAdjustResult(matchedApp: false, justReachedHundred: false, reachedLimit: true)
+        }
+
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else {
+            host?.feedback.play(.failure)
+            return FocusedAppAdjustResult(matchedApp: false, justReachedHundred: false, reachedLimit: true)
+        }
+
+        func findFocusedAudioApp() -> DropletAudioApp? {
+            if let byPID = apps.first(where: { $0.id == frontmost.processIdentifier }) {
+                return byPID
+            }
+            if let bid = frontmost.bundleIdentifier, !bid.isEmpty,
+               let byBundle = apps.first(where: { $0.bundleID == bid || $0.persistenceID == bid }) {
+                return byBundle
+            }
+            if let locName = frontmost.localizedName, !locName.isEmpty,
+               let byName = apps.first(where: { $0.name.localizedCaseInsensitiveCompare(locName) == .orderedSame }) {
+                return byName
+            }
+            return nil
+        }
+
+        var targetApp = findFocusedAudioApp()
+        if targetApp == nil {
+            refreshAudioApps(force: true)
+            targetApp = findFocusedAudioApp()
+        }
+
+        guard let app = targetApp else {
+            host?.feedback.play(.failure)
+            return FocusedAppAdjustResult(matchedApp: false, justReachedHundred: false, reachedLimit: true)
+        }
+
+        let rawCurrent = app.isMuted ? 0.0 : app.gain
+        // Snap nearly-exact 1/16 segment positions so repeated 6.25% steps never accumulate drift
+        let nearestSegment = (rawCurrent / Self.macVolumeStep).rounded() * Self.macVolumeStep
+        let currentGain = abs(rawCurrent - nearestSegment) < 0.002 ? nearestSegment : rawCurrent
+
+        let nextGain: Double
+        var justReachedHundred = false
+        var reachedLimit = false
+
+        if delta > 0 {
+            if currentGain >= 0.998 {
+                if allowBoostOnFocusedAppVolumeShortcut {
+                    if !isBoostMode {
+                        suppressNextBoostHUD = true
+                        isBoostMode = true
+                    }
+                    nextGain = min(currentGain + delta, DropletBoostScaler.boostMax)
+                    reachedLimit = nextGain >= DropletBoostScaler.boostMax - 0.001
+                } else {
+                    // Boost via shortcut disabled: keep capped at 100% (or current gain if already manually boosted)
+                    nextGain = max(currentGain, DropletBoostScaler.standardMax)
+                    reachedLimit = true
+                }
+            } else {
+                let rawNext = currentGain + delta
+                if rawNext >= 0.998 {
+                    nextGain = 1.0
+                    justReachedHundred = true
+                    reachedLimit = !allowBoostOnFocusedAppVolumeShortcut
+                } else {
+                    nextGain = rawNext
+                }
+            }
+        } else {
+            // Never disable Boost Mode when decreasing volume
+            let rawNext = currentGain + delta
+            if rawNext <= 0.002 {
+                nextGain = 0.0
+                reachedLimit = true
+            } else {
+                nextGain = rawNext
+            }
+        }
+
+        // Preserve exact 1/16th (6.25%) precision without truncating to whole percents
+        let snappedNext = (nextGain / Self.macVolumeStep).rounded() * Self.macVolumeStep
+        let finalGain = abs(nextGain - snappedNext) < 0.002
+            ? min(max(snappedNext, 0.0), DropletBoostScaler.boostMax)
+            : min(max(nextGain, 0.0), DropletBoostScaler.boostMax)
+
+        setAppVolume(pid: app.id, gain: finalGain)
+
+        if finalGain <= 0.001,
+           let idx = apps.firstIndex(where: { $0.id == app.id }),
+           !apps[idx].isMuted {
+            apps[idx].isMuted = true
+            savedAppMutes[apps[idx].persistenceID] = true
+            taps[app.id]?.isMuted = true
+            persistPreferences()
+        }
+
+        host?.feedback.play(.tick)
+        presentFocusedAppVolumeHUD(app: app, gain: finalGain)
+        return FocusedAppAdjustResult(
+            matchedApp: true,
+            justReachedHundred: justReachedHundred,
+            reachedLimit: reachedLimit
+        )
+    }
+
+    /// Updates the focused app's volume when scrubbing directly on the segmented volume HUD slider.
+    public func setFocusedAppVolumeFromHUD(pid: pid_t, gain: Double) {
+        let clamped = min(max(gain.isFinite ? gain : 0, 0.0), isBoostMode ? DropletBoostScaler.boostMax : DropletBoostScaler.standardMax)
+        let roundedGain = (clamped * 100.0).rounded() / 100.0
+        setAppVolume(pid: pid, gain: roundedGain)
+        if roundedGain <= 0.001,
+           let idx = apps.firstIndex(where: { $0.id == pid }),
+           !apps[idx].isMuted {
+            apps[idx].isMuted = true
+            savedAppMutes[apps[idx].persistenceID] = true
+            taps[pid]?.isMuted = true
+            persistPreferences()
+        }
+        if let app = apps.first(where: { $0.id == pid }) {
+            focusedAppHUDState = FocusedAppVolumeHUDState(
+                appPID: app.id,
+                appName: app.name,
+                appIcon: app.icon,
+                gain: roundedGain,
+                isBoostMode: isBoostMode
+            )
+        }
     }
 
     public func setAppRoute(pid: pid_t, deviceUID: String?) {
@@ -2675,6 +3012,7 @@ public final class DropletAudioEngine: ObservableObject {
         masterEQ = prefs.value(forKey: PrefKey.masterEQ, default: .flat)
         defaultEQPreset = prefs.value(forKey: PrefKey.defaultPreset, default: .flat)
         softLimiterEnabled = prefs.value(forKey: PrefKey.softLimiter, default: true)
+        allowBoostOnFocusedAppVolumeShortcut = prefs.value(forKey: PrefKey.focusedAppShortcutBoost, default: true)
         liveActivityEnabled = prefs.value(forKey: PrefKey.liveActivityEnabled, default: true)
         liveActivityStyle = prefs.value(forKey: PrefKey.liveActivityStyle, default: .compact)
         showPersistentMuteBesideNotch = prefs.value(forKey: PrefKey.liveActivityPersistentMute, default: true)
@@ -2726,6 +3064,7 @@ public final class DropletAudioEngine: ObservableObject {
         prefs.setValue(masterEQ, forKey: PrefKey.masterEQ)
         prefs.setValue(defaultEQPreset, forKey: PrefKey.defaultPreset)
         prefs.setValue(softLimiterEnabled, forKey: PrefKey.softLimiter)
+        prefs.setValue(allowBoostOnFocusedAppVolumeShortcut, forKey: PrefKey.focusedAppShortcutBoost)
         prefs.setValue(liveActivityEnabled, forKey: PrefKey.liveActivityEnabled)
         prefs.setValue(liveActivityStyle, forKey: PrefKey.liveActivityStyle)
         prefs.setValue(showPersistentMuteBesideNotch, forKey: PrefKey.liveActivityPersistentMute)
@@ -2787,6 +3126,51 @@ public final class DropletAudioEngine: ObservableObject {
         )
     }
 
+    private func presentFocusedAppVolumeHUD(app: DropletAudioApp, gain: Double) {
+        guard !suppressHUD, let host else { return }
+        guard liveActivityEnabled else { return }
+
+        let nextState = FocusedAppVolumeHUDState(
+            appPID: app.id,
+            appName: app.name,
+            appIcon: app.icon,
+            gain: gain,
+            isBoostMode: isBoostMode
+        )
+        focusedAppHUDState = nextState
+
+        let now = CFAbsoluteTimeGetCurrent()
+        // Avoid re-posting DropletHUDRequest on every 65ms repeat/rapid tap;
+        // `@ObservedObject` updates the live slider immediately at 120fps, while re-presenting
+        // every ~0.35s keeps Droppy's 1.6s auto-dismiss timer alive smoothly.
+        let needsHostPresent = (now - lastFocusedHUDPresentTime) >= 0.35 || lastFocusedHUDPID != app.id
+        guard needsHostPresent else { return }
+
+        clearTransientCompactActivity()
+        host.hud.dismiss(id: "aac.audio-state")
+
+        let percent = Int((min(max(gain, 0), DropletBoostScaler.boostMax) * 100).rounded())
+        let engineRef = self
+        let request = DropletHUDRequest(
+            id: "aac.focused-app-volume",
+            duration: 1.6,
+            priority: .high,
+            accessibilityLabel: "\(app.name) volume \(percent) percent",
+            isExpanded: true,
+            expandedContentHeight: 36
+        ) {
+            FocusedAppVolumeHUDCompactStrip(engine: engineRef)
+        } expanded: {
+            FocusedAppVolumeHUDSliderView(engine: engineRef)
+        }
+        if host.hud.present(request) {
+            lastFocusedHUDPresentTime = now
+            lastFocusedHUDPID = app.id
+        } else {
+            lastFocusedHUDPresentTime = 0
+        }
+    }
+
     private func clearTransientCompactActivity() {
         transientCompactActivityTask?.cancel()
         transientCompactActivityTask = nil
@@ -2813,6 +3197,9 @@ public final class DropletAudioEngine: ObservableObject {
         withAnimation(DroppyAnimation.state) {
             hudState = nextState
         }
+
+        host.hud.dismiss(id: "aac.focused-app-volume")
+        lastFocusedHUDPresentTime = 0
 
         let engineRef = self
         switch liveActivityStyle {

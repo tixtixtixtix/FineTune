@@ -171,6 +171,28 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
                 self?.engine.isBoostMode.toggle()
             }
         }
+
+        host.shortcuts.register(
+            id: "increase-focused-app-volume",
+            title: "Increase Focused App Volume",
+            defaultShortcut: nil
+        ) { [weak self] in
+            self?.engine.handleFocusedAppVolumeShortcut(
+                shortcutID: "increase-focused-app-volume",
+                isIncrease: true
+            )
+        }
+
+        host.shortcuts.register(
+            id: "decrease-focused-app-volume",
+            title: "Decrease Focused App Volume",
+            defaultShortcut: nil
+        ) { [weak self] in
+            self?.engine.handleFocusedAppVolumeShortcut(
+                shortcutID: "decrease-focused-app-volume",
+                isIncrease: false
+            )
+        }
     }
 
     func openExpandedMixer(triggersHaptic: Bool = true) {
@@ -424,7 +446,7 @@ extension AdvancedAudioControlDroplet: SettingsPaneProviding, SettingsPagesProvi
         [
             SettingsSearchEntry(title: "Output & input per app", keywords: ["routing", "app", "speakers", "headphones", "microphone", "mic", "input", "global master"]),
             SettingsSearchEntry(title: "Preferred devices", keywords: ["priority", "automatic", "output order", "input order", "switch"]),
-            SettingsSearchEntry(title: "Equalizer & Boost", keywords: ["eq", "boost", "200%", "limiter", "low", "mid", "high", "waveform", "sensitivity"]),
+            SettingsSearchEntry(title: "Equalizer & Boost", keywords: ["eq", "boost", "200%", "limiter", "low", "mid", "high", "waveform", "sensitivity", "shortcut", "focused"]),
             SettingsSearchEntry(title: "Live Activity", keywords: ["live activity", "notch", "compact", "expanded", "mute", "mic", "boost", "hud", "indicator"]),
             SettingsSearchEntry(title: "Animation speed", keywords: ["speed", "smooth", "turtle", "human", "cheetah", "eagle", "slider", "bars"])
         ]
@@ -517,6 +539,7 @@ extension AdvancedAudioControlDroplet: MCPToolProviding {
         case "get_audio_state":
             let payload: [String: Any] = [
                 "boostMode": engine.isBoostMode,
+                "allowBoostOnFocusedAppVolumeShortcut": engine.allowBoostOnFocusedAppVolumeShortcut,
                 "eqTarget": {
                     switch engine.selectedEQTarget {
                     case .master: return "master"

@@ -121,7 +121,7 @@ struct AudioControlSettingsPane: View {
                     }
                     DropletControlRow(
                         title: "Keyboard shortcuts",
-                        infoTip: "Assign global shortcuts to open Advanced Audio Control, toggle Global Mute, toggle Mic Mute, or toggle 200% Boost Mode."
+                        infoTip: "Assign global shortcuts to open Advanced Audio Control, toggle Global Mute, toggle Mic Mute, toggle 200% Boost Mode, or increase/decrease the focused app's volume."
                     ) {
                         Button("Configure shortcuts") {
                             onOpenShortcuts()
@@ -713,6 +713,11 @@ struct EqualizerBoostSettingsPage: View {
                         subtitle: "Smoothly compresses peaks above -0.5 dBFS to keep boosted audio clean without harsh digital distortion.",
                         isOn: $engine.softLimiterEnabled
                     )
+                    DropletToggleRow(
+                        title: "Allow Boost on app volume shortcuts",
+                        subtitle: "When enabled, pressing Increase Focused App Volume at 100% automatically enables Boost Mode and steps up to 200%. Decreasing volume never disables Boost Mode.",
+                        isOn: $engine.allowBoostOnFocusedAppVolumeShortcut
+                    )
                 }
             }
 
@@ -1150,7 +1155,7 @@ struct LiveActivitySettingsPage: View {
             DropletSettingsCard {
                 DropletToggleRow(
                     title: "Global audio live activity",
-                    subtitle: "Show audio mute, microphone mute, and boost transitions in the notch.",
+                    subtitle: "Show audio mute, microphone mute, boost, and focused app volume transitions in the notch.",
                     isOn: $engine.liveActivityEnabled
                 )
                 DropletToggleRow(
@@ -1159,24 +1164,13 @@ struct LiveActivitySettingsPage: View {
                     isOn: $engine.showPersistentMuteBesideNotch
                 )
                 .disabled(!engine.liveActivityEnabled)
-            }
 
-            DropletSettingsSection {
-                settingsSectionHeader("Style")
-            } content: {
-                DropletSettingsCard {
-                    HStack(alignment: .top, spacing: 12) {
-                        LiveActivityStyleOptionCard(
-                            style: .compact,
-                            isSelected: engine.liveActivityStyle == .compact,
-                            outputName: engine.activeOutputDisplayName,
-                            onSelect: {
-                                withAnimation(DroppyAnimation.state) {
-                                    engine.liveActivityStyle = .compact
-                                }
-                            }
-                        )
-                        LiveActivityStyleOptionCard(
+                DropletControlRow(
+                    title: "How live activities look",
+                    infoTip: "Choose between an expanded card below the notch or a tight compact strip around it."
+                ) {
+                    HStack(spacing: 8) {
+                        LiveActivityStylePickerTile(
                             style: .expanded,
                             isSelected: engine.liveActivityStyle == .expanded,
                             outputName: engine.activeOutputDisplayName,
@@ -1186,10 +1180,19 @@ struct LiveActivitySettingsPage: View {
                                 }
                             }
                         )
+                        LiveActivityStylePickerTile(
+                            style: .compact,
+                            isSelected: engine.liveActivityStyle == .compact,
+                            outputName: engine.activeOutputDisplayName,
+                            onSelect: {
+                                withAnimation(DroppyAnimation.state) {
+                                    engine.liveActivityStyle = .compact
+                                }
+                            }
+                        )
                     }
-                    .padding(.vertical, 4)
                     .disabled(!engine.liveActivityEnabled)
-                    .opacity(engine.liveActivityEnabled ? 1 : 0.48)
+                    .opacity(engine.liveActivityEnabled ? 1 : 0.45)
                 }
             }
 
@@ -1256,144 +1259,129 @@ struct LiveActivitySettingsPage: View {
     }
 }
 
-private struct LiveActivityStyleOptionCard: View {
+/// Visual picker tile matching Droppy's native `PickerTile` (`100x48`, `6pt` continuous corners,
+/// `3pt` accent selection ring with `3.5pt` outer pad, vibrant blue desktop backdrop, pure black
+/// curved notch silhouette with zero grey camera pill, and sentence-case caption underneath).
+private struct LiveActivityStylePickerTile: View {
     let style: DropletAudioEngine.AudioLiveActivityStyle
     let isSelected: Bool
     let outputName: String
     let onSelect: () -> Void
 
+    private static let tileWidth: CGFloat = 100
+    private static let tileHeight: CGFloat = 48
+    private static let cornerRadius: CGFloat = 6
+    private static let ringPad: CGFloat = 3.5
     private static let muteCoral = Color(red: 1.0, green: 0.34, blue: 0.34)
 
-    var body: some View {
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 10) {
-                previewStage
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 82)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.black.opacity(0.42))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    /// Concise device label so the `100x48` thumbnail never truncates awkwardly.
+    private var shortDeviceLabel: String {
+        let trimmed = outputName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.contains("speaker") { return "Speakers" }
+        if lower.contains("airpods") { return "AirPods" }
+        if lower.contains("headphone") { return "Headphones" }
+        if trimmed.count <= 10, !trimmed.isEmpty { return trimmed }
+        if let firstWord = trimmed.split(separator: " ").first, !firstWord.isEmpty {
+            return String(firstWord.prefix(10))
+        }
+        return "Speakers"
+    }
 
-                HStack(alignment: .center, spacing: 6) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(style.title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Text(style.subtitle)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+
+        Button(action: onSelect) {
+            VStack(spacing: 3) {
+                thumbnail
+                    .frame(width: Self.tileWidth, height: Self.tileHeight)
+                    .clipShape(shape)
+                    .padding(Self.ringPad)
+                    .overlay {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: Self.cornerRadius + Self.ringPad, style: .continuous)
+                                .strokeBorder(Color.accentColor, lineWidth: 3)
+                        }
                     }
-                    Spacer(minLength: 4)
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.45))
-                }
+
+                Text(verbatim: style.title)
+                    .font(.subheadline)
+                    .fontWeight(isSelected ? .semibold : .regular)
+                    .foregroundStyle(isSelected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+                    .frame(width: Self.tileWidth + Self.ringPad * 2)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.04))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Color.accentColor : Color.primary.opacity(0.10),
-                        lineWidth: isSelected ? 1.5 : 1
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(style.title) style")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(style.title) live activity style")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
+    private var desktopBackdrop: some View {
+        LinearGradient(
+            colors: [
+                Color(red: 0.08, green: 0.14, blue: 0.99),
+                Color(red: 0.05, green: 0.08, blue: 0.90)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
     @ViewBuilder
-    private var previewStage: some View {
-        switch style {
-        case .compact:
-            // Mini notch-top mockup: tightly wraps the notch with leading red glyph + trailing "Muted"
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    Image(systemName: "speaker.slash.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Self.muteCoral)
-                        .frame(width: 30, alignment: .leading)
+    private var thumbnail: some View {
+        ZStack(alignment: .top) {
+            desktopBackdrop
 
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(Color.white.opacity(0.07))
-                        .frame(width: 58, height: 14)
-
-                    Text("Muted")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Self.muteCoral)
-                        .frame(width: 40, alignment: .trailing)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 24)
-                .background(
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 0,
-                        bottomLeadingRadius: 9,
-                        bottomTrailingRadius: 9,
-                        topTrailingRadius: 0,
-                        style: .continuous
-                    )
+            switch style {
+            case .expanded:
+                // Deep curved black notch silhouette sitting below the top edge (pure black, zero grey notch pill)
+                DroppyNotchShellShape(topCornerRadius: 10, bottomRadius: 11)
                     .fill(Color.black)
-                )
-                Spacer(minLength: 0)
-            }
-
-        case .expanded:
-            // Mini below-notch card mockup: unified top grey state ("Muted") + large bold white device name + coral glyph
-            VStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.white.opacity(0.07))
-                        .frame(width: 54, height: 10)
-                        .padding(.top, 3)
-
-                    HStack(alignment: .center, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 1.5) {
-                            Text("Muted")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.55))
-                                .lineLimit(1)
-                            Text(outputName)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                    .overlay(alignment: .bottom) {
+                        HStack(alignment: .center, spacing: 5) {
+                            Image(systemName: "speaker.slash.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Self.muteCoral)
+                            VStack(alignment: .leading, spacing: 0.5) {
+                                Text("Muted")
+                                    .font(.system(size: 6.5, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.58))
+                                    .lineLimit(1)
+                                Text(shortDeviceLabel)
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+                            Spacer(minLength: 0)
                         }
-                        Spacer(minLength: 4)
-                        Image(systemName: "speaker.slash.fill")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(Self.muteCoral)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 6)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-                    .padding(.bottom, 10)
-                }
-                .frame(maxWidth: 168)
-                .background(
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 0,
-                        bottomLeadingRadius: 14,
-                        bottomTrailingRadius: 14,
-                        topTrailingRadius: 0,
-                        style: .continuous
-                    )
+                    .frame(width: 94, height: 37)
+
+            case .compact:
+                // Tight shallow compact black notch strip hugging the top edge (pure black, zero grey notch pill)
+                DroppyNotchShellShape(topCornerRadius: 6, bottomRadius: 7)
                     .fill(Color.black)
-                )
-                Spacer(minLength: 0)
+                    .overlay {
+                        HStack(spacing: 4) {
+                            Image(systemName: "speaker.slash.fill")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(Self.muteCoral)
+                            Spacer(minLength: 4)
+                            Text("Muted")
+                                .font(.system(size: 7.5, weight: .semibold))
+                                .foregroundStyle(Self.muteCoral)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                    }
+                    .frame(width: 90, height: 17)
             }
         }
     }
