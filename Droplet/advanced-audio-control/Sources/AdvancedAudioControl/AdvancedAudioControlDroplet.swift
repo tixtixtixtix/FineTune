@@ -42,50 +42,23 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
 
         // Only broadcast layout/size changes on structural UI transitions (never on live audio metering!)
         // so Droppy's ExpandedSurface host never churns or breaks the live waveform when opened via shortcut.
-        let deviceCounts = Publishers.CombineLatest(
-            engine.$outputDevices.map(\.count).removeDuplicates(),
-            engine.$inputDevices.map(\.count).removeDuplicates()
-        )
-        let appCounts = Publishers.CombineLatest(
-            engine.$apps.map(\.count).removeDuplicates(),
-            engine.$inputApps.map(\.count).removeDuplicates()
-        )
-        Publishers.CombineLatest4(
-            appCounts,
-            deviceCounts,
-            engine.$selectedControlTab.removeDuplicates(),
-            engine.$selectedEQTarget.removeDuplicates()
-        )
-        .dropFirst()
-        // @Published emits on willSet; receive(on: DispatchQueue.main) guarantees Droppy reads
-        // widgetDescriptors and expandedSurfaceSize AFTER the new apps/tab/EQ state is stored.
-        .receive(on: DispatchQueue.main)
-        .sink { [weak self] _, _, _, _ in
-            guard let self else { return }
-            self.objectWillChange.send()
-            self.host?.shelf.invalidateLayout(for: Self.mixerWidgetID)
-        }
-        .store(in: &layoutInvalidationCancellables)
+        engine.layoutDidChange
+            .sink { [weak self] in
+                guard let self else { return }
+                self.objectWillChange.send()
+                self.host?.shelf.invalidateLayout(for: Self.mixerWidgetID)
+            }
+            .store(in: &layoutInvalidationCancellables)
 
         // Live Activity beside the notch:
         // - Persistent for active Audio Mute & Mic Mute (NEVER persistent for Boost)
         // - Also carries 1.6s transient Compact notifications so notifications and Live Activity
         //   share the exact tight Live Activity width with zero size jump.
-        let persistentMuteFlags = Publishers.CombineLatest4(
-            engine.$liveActivityEnabled.removeDuplicates(),
-            engine.$showPersistentMuteBesideNotch.removeDuplicates(),
-            engine.$isGlobalMuted.removeDuplicates(),
-            engine.$isMicMuted.removeDuplicates()
-        )
-        Publishers.CombineLatest(
-            persistentMuteFlags,
-            engine.$transientCompactActivity.removeDuplicates()
-        )
-        .receive(on: DispatchQueue.main)
-        .sink { [weak self] _, _ in
-            self?.syncMuteLiveActivity()
-        }
-        .store(in: &layoutInvalidationCancellables)
+        engine.liveActivityDidChange
+            .sink { [weak self] in
+                self?.syncMuteLiveActivity()
+            }
+            .store(in: &layoutInvalidationCancellables)
 
         syncMuteLiveActivity()
         registerShortcuts(with: host)
@@ -197,7 +170,7 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
 
     func openExpandedMixer(triggersHaptic: Bool = true) {
         guard let host else { return }
-        engine.refreshAudioApps()
+        engine.scheduleRefreshAudioApps(immediate: true)
         if let eqTarget = engine.selectedEQTarget, engine.equalizerAppearance == .liveWaveform {
             engine.ensureSpectrumTaps(for: eqTarget)
         }
@@ -588,6 +561,7 @@ extension AdvancedAudioControlDroplet: MCPToolProviding {
                         "muted": app.isMuted,
                         "routedDeviceUID": app.routedDeviceUID as Any,
                         "tapActive": diag.active,
+                        "tapMode": diag.mode as Any,
                         "tapPeak": (diag.peak * 1000).rounded() / 1000,
                         "spectrumMax": (diag.maxBar * 1000).rounded() / 1000
                     ]

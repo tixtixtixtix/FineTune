@@ -141,7 +141,6 @@ public struct DropletAudioApp: Identifiable {
     public var isMuted: Bool
     public var routedDeviceUID: String?  // nil = follows Global Master
     public var eq: DropletThreeBandEQ
-    public var spectrum: [Double]
 
     public init(
         id: pid_t,
@@ -153,8 +152,7 @@ public struct DropletAudioApp: Identifiable {
         gain: Double = 1.0,
         isMuted: Bool = false,
         routedDeviceUID: String? = nil,
-        eq: DropletThreeBandEQ = .flat,
-        spectrum: [Double] = DropletThreeBandEQ.defaultSpectrum
+        eq: DropletThreeBandEQ = .flat
     ) {
         self.id = id
         self.processObjectIDs = processObjectIDs
@@ -166,7 +164,6 @@ public struct DropletAudioApp: Identifiable {
         self.isMuted = isMuted
         self.routedDeviceUID = routedDeviceUID
         self.eq = eq
-        self.spectrum = spectrum
     }
 }
 
@@ -271,6 +268,8 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
 
     public static let idleSpectrum: [Double] = Array(repeating: 0.0, count: spectrumBarCount)
 
+    public static let defaultSpectrumFloat: [Float] = defaultSpectrum.map { Float($0) }
+
     public static let defaultSpectrum: [Double] = [
         0.94, 0.88, 0.78, 0.68, 0.56, 0.42, 0.30, 0.24, 0.34, 0.26,
         0.20, 0.28, 0.40, 0.32, 0.26, 0.44, 0.54, 0.46, 0.36, 0.42,
@@ -303,11 +302,31 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
 
     public init(bandsDB: [Double], isEnabled: Bool = true) {
         let normalized = Self.normalizedTenBands(bandsDB)
-        let summary = Self.summaryThreeBands(from: normalized)
-        self.lowDB = summary.low
-        self.midDB = summary.mid
-        self.highDB = summary.high
+        self.init(alreadyNormalizedBands: normalized, isEnabled: isEnabled)
+    }
+
+    private init(alreadyNormalizedBands normalized: [Double], isEnabled: Bool) {
+        let low = Self.clamp((normalized[0] + normalized[1] + normalized[2]) / 3.0)
+        let mid = Self.clamp((normalized[3] + normalized[4] + normalized[5] + normalized[6]) / 4.0)
+        let high = Self.clamp((normalized[7] + normalized[8] + normalized[9]) / 3.0)
+        self.lowDB = low
+        self.midDB = mid
+        self.highDB = high
         self.bandsDB = normalized
+        self.isEnabled = isEnabled
+    }
+
+    private init(
+        clampedLow: Double,
+        clampedMid: Double,
+        clampedHigh: Double,
+        alreadyNormalizedBands: [Double],
+        isEnabled: Bool
+    ) {
+        self.lowDB = clampedLow
+        self.midDB = clampedMid
+        self.highDB = clampedHigh
+        self.bandsDB = alreadyNormalizedBands
         self.isEnabled = isEnabled
     }
 
@@ -384,21 +403,26 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         let nextMid = Self.clamp(mid ?? midDB)
         let nextHigh = Self.clamp(high ?? highDB)
         return DropletThreeBandEQ(
-            lowDB: nextLow,
-            midDB: nextMid,
-            highDB: nextHigh,
-            bandsDB: Self.projectedTenBands(low: nextLow, mid: nextMid, high: nextHigh),
+            clampedLow: nextLow,
+            clampedMid: nextMid,
+            clampedHigh: nextHigh,
+            alreadyNormalizedBands: Self.projectedTenBands(low: nextLow, mid: nextMid, high: nextHigh),
             isEnabled: true
         )
     }
 
     /// Returns a copy after updating a single Advanced ISO band (`0..<10`) while preserving exact 10-band state.
     public func updatingAdvancedBand(at index: Int, db: Double) -> DropletThreeBandEQ {
-        var nextBands = Self.normalizedTenBands(bandsDB)
+        var nextBands: [Double]
+        if bandsDB.count == Self.bandCount {
+            nextBands = bandsDB
+        } else {
+            nextBands = Self.normalizedTenBands(bandsDB)
+        }
         if index >= 0 && index < Self.bandCount {
             nextBands[index] = Self.clamp(db)
         }
-        return DropletThreeBandEQ(bandsDB: nextBands, isEnabled: true)
+        return DropletThreeBandEQ(alreadyNormalizedBands: nextBands, isEnabled: true)
     }
 
     public func isApproximatelyEqual(to other: DropletThreeBandEQ, for mode: DropletEQMode) -> Bool {
@@ -460,6 +484,9 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         case .basic:
             return tenBandGainsDB
         case .advanced:
+            if bandsDB.count == Self.bandCount {
+                return bandsDB.map { Float(Self.clamp($0)) }
+            }
             return Self.normalizedTenBands(bandsDB).map { Float($0) }
         }
     }
@@ -734,5 +761,56 @@ public struct DropletWaveformSensitivityConfig: Equatable, Codable, Sendable {
             highSensitivity: 1.00,
             lowMidNoise: steppedNoise
         )
+    }
+}
+
+/// Reusable 52-bar spectrum scratch & display-rate interpolation buffer stored as `@State` in
+/// live waveform views so 60/120 fps `Canvas` redraws incur zero per-frame heap allocations,
+/// zero SwiftUI state invalidations, and silky frame-rate-independent motion even on Bluetooth devices.
+@MainActor
+final class DropletSpectrumScratchBuffer {
+    var target: [Float] = [Float](repeating: 0, count: DropletThreeBandEQ.spectrumBarCount)
+    var display: [Float] = [Float](repeating: 0, count: DropletThreeBandEQ.spectrumBarCount)
+    private var lastTimestamp: TimeInterval = 0
+
+    /// Advances `display` toward `target` for `date` using frame-rate-independent smoothing.
+    /// Returns `true` if any bar is visible (`> 0.008`), or `false` when fully settled at silence.
+    func advance(at date: Date, hasSignal: Bool, immediate: Bool) -> Bool {
+        let count = DropletThreeBandEQ.spectrumBarCount
+        let now = date.timeIntervalSinceReferenceDate
+
+        if immediate {
+            lastTimestamp = now
+            if hasSignal {
+                for i in 0..<count { display[i] = target[i] }
+                return true
+            }
+            for i in 0..<count { display[i] = 0 }
+            return false
+        }
+
+        let dt: Double
+        if lastTimestamp > 0 {
+            dt = min(max(now - lastTimestamp, 1.0 / 240.0), 1.0 / 20.0)
+        } else {
+            dt = 1.0 / 60.0
+        }
+        lastTimestamp = now
+
+        // Snappy 12 ms attack + smooth 32 ms release glides cleanly across 60/120 Hz frames and BT jitter
+        let atkAlpha = Float(1.0 - exp(-dt / 0.012))
+        let relAlpha = Float(1.0 - exp(-dt / 0.032))
+        var anyVisible = false
+
+        for i in 0..<count {
+            let goal: Float = hasSignal ? target[i] : 0.0
+            let cur = display[i]
+            let alpha = goal > cur ? atkAlpha : relAlpha
+            var next = cur + (goal - cur) * alpha
+            if next < 0.008 { next = 0.0 }
+            display[i] = next
+            if next > 0.01 { anyVisible = true }
+        }
+        return anyVisible
     }
 }

@@ -26,7 +26,7 @@ import SwiftUI
 
 /// Compact leading wing (matches persistent Live Activity leading wing size & metrics 1:1).
 struct AudioHUDLeadingWing: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
 
     var body: some View {
         Image(systemName: engine.hudState.symbol)
@@ -39,7 +39,7 @@ struct AudioHUDLeadingWing: View {
 
 /// Compact trailing wing (matches persistent Live Activity trailing wing size & metrics 1:1).
 struct AudioHUDTrailingWing: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -58,7 +58,7 @@ struct AudioHUDTrailingWing: View {
 /// Unified expanded card sitting cleanly below the notch:
 /// Left semantic glyph + right 2-line text (muted grey state on top, large bold white device name below).
 struct AudioHUDExpandedCard: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
 
     var body: some View {
         let state = engine.hudState
@@ -95,7 +95,7 @@ struct AudioHUDExpandedCard: View {
 /// Droppy-style 16-segment volume HUD for the focused app, replacing the volume speaker glyph
 /// with the focused app's icon on the left and supporting smooth 0–100% and 0–200% Boost scaling.
 struct FocusedAppVolumeHUDSliderView: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
     @State private var dragGain: Double? = nil
 
     private let segmentCount = 16
@@ -228,7 +228,7 @@ struct FocusedAppVolumeHUDSliderView: View {
 
 /// Compact strip fallback for the focused-app volume HUD request.
 struct FocusedAppVolumeHUDCompactStrip: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
 
     var body: some View {
         if let state = engine.focusedAppHUDState {
@@ -257,7 +257,7 @@ struct FocusedAppVolumeHUDCompactStrip: View {
 /// Compact Live Activity leading wing: shows either a 1.6s transient Compact notification
 /// (Muted, Unmuted, Boost On/Off, Global) or persistent Audio/Mic Mute at the exact same size.
 struct AudioMuteLiveActivityLeading: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
     let context: CompactLiveActivityContext
     @Environment(\.dropletCompactPresentation) private var presentation
 
@@ -303,7 +303,7 @@ struct AudioMuteLiveActivityLeading: View {
 
 /// Compact Live Activity trailing wing: morphs seamlessly between transient notifications and persistent "Muted".
 struct AudioMuteLiveActivityTrailing: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
     let context: CompactLiveActivityContext
     @Environment(\.dropletCompactPresentation) private var presentation
 
@@ -345,7 +345,7 @@ struct AudioMuteLiveActivityTrailing: View {
 
 /// Companion puck mark when riding beside another Droppy activity.
 struct AudioMuteCompanionMark: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
     let context: CompactLiveActivityContext
 
     private var symbolName: String {
@@ -376,7 +376,7 @@ struct AudioMuteCompanionMark: View {
 //   divider between system and app volumes and a bottom fade
 
 struct AudioControlShelfWidget: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
     let layout: ShelfWidgetLayout
     let onOpenExpanded: () -> Void
 
@@ -407,7 +407,7 @@ struct AudioControlShelfWidget: View {
 }
 
 private struct AudioControlSplitOrControlCenterView: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
     let layout: ShelfWidgetLayout
     let onOpenExpanded: () -> Void
 
@@ -440,7 +440,7 @@ private struct AudioControlSplitOrControlCenterView: View {
 }
 
 private struct AudioControlShelfSlidersContent: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
     let layout: ShelfWidgetLayout
     let maxViewportHeight: CGFloat
     let onOpenExpanded: () -> Void
@@ -516,7 +516,7 @@ private struct AudioControlShelfSlidersContent: View {
                     onSetVolume: { engine.setDeviceVolume(device.uid, isInput: false, to: $0) },
                     onSetGlobalMaster: { engine.setGlobalMaster(deviceUID: device.uid) },
                     onToggleMute: { engine.toggleDeviceMute(device.uid, isInput: false) },
-                    equalizerMenuItems: shelfEqualizerMenuItems,
+                    equalizerMenuItems: { shelfEqualizerMenuItems },
                     onOpenExpanded: onOpenExpanded
                 )
             }
@@ -635,7 +635,7 @@ private struct AudioControlShelfSlidersContent: View {
 // MARK: - Expanded Surface (Full Auto-Growing Mixer & Inline 3-Band EQ)
 
 struct AudioControlExpandedView: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
     let context: ExpandedSurfaceContext
 
     var body: some View {
@@ -726,6 +726,7 @@ private struct ControlCenterButtonPocketMask: View {
                 .blendMode(.destinationOut)
         }
         .compositingGroup()
+        .drawingGroup()
     }
 }
 
@@ -737,7 +738,7 @@ private enum AudioMixerControlsPlacement {
 }
 
 private struct AudioControlMixerContent: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
     let layout: ShelfWidgetLayout
     let isPreview: Bool
     let capAppsAtTwoAndHalf: Bool
@@ -1144,7 +1145,7 @@ private struct AudioControlMixerContent: View {
                                     }
                                 }
                             },
-                            equalizerMenuItems: device.isInput ? [] : speakerEqualizerMenuItems
+                            equalizerMenuItems: { device.isInput ? [] : speakerEqualizerMenuItems }
                         )
 
                         if isMasterEQExpanded {
@@ -1373,7 +1374,10 @@ private struct AudioControlMixerContent: View {
     }
 
     private func inputAppRowsStack(availableInputs: [DropletAudioDevice]) -> some View {
-        VStack(spacing: 7) {
+        let defaultMicName = engine.inputDeviceDisplayName(
+            for: engine.displayedActiveUID(for: .input, isPreview: isPreview)
+        )
+        return VStack(spacing: 7) {
             ForEach(activeInputApps) { app in
                 AppInputRoutePill(
                     app: app,
@@ -1382,9 +1386,7 @@ private struct AudioControlMixerContent: View {
                         ? "Default"
                         : engine.inputDeviceDisplayName(for: app.assignedInputUID),
                     inputDevices: availableInputs,
-                    defaultMicName: engine.inputDeviceDisplayName(
-                        for: engine.displayedActiveUID(for: .input, isPreview: isPreview)
-                    ),
+                    defaultMicName: defaultMicName,
                     onAssignInput: { deviceUID in
                         engine.setAppInputRoute(
                             persistenceID: app.persistenceID,
@@ -1398,15 +1400,17 @@ private struct AudioControlMixerContent: View {
     }
 
     private var appRowsStack: some View {
-        VStack(spacing: 7) {
+        let outputDevicesList = engine.displayedDevices(for: .output, isPreview: isPreview)
+        let masterName = engine.resolvedGlobalMasterName
+        return VStack(spacing: 7) {
             ForEach(activeApps) { app in
                 let isSelectedEQ = engine.selectedEQTarget == .app(app.id)
                 VStack(spacing: 7) {
                     AppVolumeSliderPill(
                         app: app,
                         indicator: engine.outputIndicator(for: app),
-                        outputDevices: engine.displayedDevices(for: .output, isPreview: isPreview),
-                        globalMasterName: engine.resolvedGlobalMasterName,
+                        outputDevices: outputDevicesList,
+                        globalMasterName: masterName,
                         isGlobalMuted: engine.isGlobalMuted,
                         isBoostMode: engine.isBoostMode,
                         isSelectedForEQ: isSelectedEQ,
@@ -1510,11 +1514,10 @@ private struct DeviceVolumeSliderPill: View {
     let onSetGlobalMaster: () -> Void
     let onToggleMute: () -> Void
     var onToggleEQ: (() -> Void)? = nil
-    var equalizerMenuItems: [DropletLiquidMenuItem] = []
+    var equalizerMenuItems: () -> [DropletLiquidMenuItem] = { [] }
     var onOpenExpanded: (() -> Void)? = nil
 
     @Environment(\.dropletWidgetLayout) private var widgetLayout
-    @State private var isDragging = false
     @State private var dragVolume: Double? = nil
 
     private struct TransitionKey: Equatable {
@@ -1639,14 +1642,12 @@ private struct DeviceVolumeSliderPill: View {
                     clickSelectsWhenInactive: !isActive,
                     excludedButtonFrames: excludedFrames,
                     onPreviewRatio: { ratio in
-                        isDragging = true
                         let nextGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
                         dragVolume = nextGain
                         onPreviewVolume(nextGain)
                     },
                     onCommitRatio: { ratio in
                         let finalGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
-                        isDragging = false
                         onSetVolume(finalGain)
                         dragVolume = nil
                     },
@@ -1787,8 +1788,9 @@ private struct DeviceVolumeSliderPill: View {
                 action: onToggleMute
             )
         )
-        if !equalizerMenuItems.isEmpty {
-            items.append(contentsOf: equalizerMenuItems)
+        let eqItems = equalizerMenuItems()
+        if !eqItems.isEmpty {
+            items.append(contentsOf: eqItems)
         }
         if let onOpenExpanded {
             items.append(
@@ -1955,7 +1957,6 @@ private struct AppVolumeSliderPill: View {
     var onOpenExpanded: (() -> Void)? = nil
 
     @Environment(\.dropletWidgetLayout) private var widgetLayout
-    @State private var isDragging = false
     @State private var dragGain: Double? = nil
 
     private struct TransitionKey: Equatable {
@@ -2116,14 +2117,12 @@ private struct AppVolumeSliderPill: View {
                     clickSelectsWhenInactive: false,
                     excludedButtonFrames: excludedButtonRects,
                     onPreviewRatio: { ratio in
-                        isDragging = true
                         let nextGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
                         dragGain = nextGain
                         onPreviewVolume(nextGain)
                     },
                     onCommitRatio: { ratio in
                         let finalGain = DropletBoostScaler.gain(forSliderPosition: ratio, boostMode: isBoostMode)
-                        isDragging = false
                         onSetVolume(finalGain)
                         dragGain = nil
                     },
@@ -2263,6 +2262,7 @@ private struct InlineEqualizerView: View {
     private static let basicLabels: [String] = ["LOW", "MID", "HIGH"]
     private static let basicNormalizedX: [CGFloat] = [0.20, 0.50, 0.80]
 
+    @Environment(\.dropletWidgetIsVisible) private var isWidgetVisible
     @State private var activeBandIndex: Int?
     @State private var hoveredBandIndex: Int?
     @State private var isResetHovered = false
@@ -2583,13 +2583,15 @@ private struct InlineEqualizerView: View {
             }
             .allowsHitTesting(false)
 
-            // Live 60fps vDSP FFT waveform only (single batched GPU Path fill, zero curve/backdrop churn)
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPreview)) { _ in
-                let liveSpectrum = engine.liveSpectrumValues(for: target, isPreview: isPreview)
-                Canvas { ctx, size in
-                    drawEQWaveform(in: &ctx, size: size, spectrum: liveSpectrum)
-                }
-            }
+            // Zero-GPU-in-process Core Animation CALayer waveform (no SwiftUI TimelineView, no Canvas,
+            // no RenderBox/Metal command buffers, zero NSView relayout, pauses automatically when hidden/silent).
+            DropletLiveWaveformLayerView(
+                engine: engine,
+                target: target,
+                isPreview: isPreview,
+                isWidgetVisible: isWidgetVisible,
+                layoutStyle: .notchEQ(mode: mode, plotHorizontalInset: plotHorizontalInset)
+            )
             .allowsHitTesting(false)
 
             // Zero-bounce EQ curve (3-band S-curve in Basic, Fritsch-Carlson monotone 10-band spline in Advanced)
@@ -2767,18 +2769,6 @@ private struct InlineEqualizerView: View {
         .init(color: .white.opacity(0.00), location: 1.00)
     ])
 
-    private static let waveformGradient = Gradient(stops: [
-        .init(color: AudioMixerPalette.eqOrange, location: 0.000),  // #FDB34C
-        .init(color: AudioMixerPalette.eqYellow, location: 0.125),  // #EAFF64
-        .init(color: AudioMixerPalette.eqMint,   location: 0.250),  // #27F999
-        .init(color: AudioMixerPalette.eqCyan,   location: 0.375),  // #6AF9FF
-        .init(color: AudioMixerPalette.eqBlueLow, location: 0.500), // #00B2FF (center)
-        .init(color: AudioMixerPalette.eqCyan,   location: 0.625),  // #6AF9FF
-        .init(color: AudioMixerPalette.eqMint,   location: 0.750),  // #27F999
-        .init(color: AudioMixerPalette.eqYellow, location: 0.875),  // #EAFF64
-        .init(color: AudioMixerPalette.eqOrange, location: 1.000)   // #FDB34C
-    ])
-
     private static let curveGradient = Gradient(stops: [
         .init(color: AudioMixerPalette.eqOrange,  location: 0.00), // #FDB34C
         .init(color: AudioMixerPalette.eqYellow,  location: 0.25), // #EAFF64
@@ -2831,61 +2821,6 @@ private struct InlineEqualizerView: View {
             ),
             style: Self.dashStyle
         )
-    }
-
-    private func drawEQWaveform(in ctx: inout GraphicsContext, size: CGSize, spectrum: [Double]) {
-        let w = size.width
-        let h = size.height
-        let midY = h * 0.5
-        let plotLeft: CGFloat = mode == .advanced ? max(plotHorizontalInset, bandX(for: 0, in: w) - 5) : plotHorizontalInset
-        let plotRight: CGFloat = mode == .advanced ? min(w - plotHorizontalInset, bandX(for: DropletThreeBandEQ.bandCount - 1, in: w) + 5) : max(w - plotHorizontalInset, plotLeft + 1)
-
-        // Live 52-Bar Mirrored Multicolor Spectrum batched into ONE GPU fill call (52x fewer draw calls)
-        let barCount = DropletThreeBandEQ.spectrumBarCount
-        let plotWidth = max(plotRight - plotLeft, 1)
-        let targetBarWidth: CGFloat = 2.8
-        let targetGap: CGFloat = 1.9
-        let targetSpan = targetBarWidth * CGFloat(barCount) + targetGap * CGFloat(barCount - 1)
-        let scale = (mode == .advanced || plotWidth < targetSpan) ? (plotWidth / targetSpan) : 1.0
-        let barWidth = targetBarWidth * scale
-        let gap = targetGap * scale
-        let totalBarsWidth = barWidth * CGFloat(barCount) + gap * CGFloat(barCount - 1)
-        let startX = mode == .advanced
-            ? (plotLeft + (plotWidth - totalBarsWidth) * 0.5)
-            : ((w - totalBarsWidth) * 0.5)
-        let maxBarSpan = max(h - 10, 1)
-        let gradTopY = midY - maxBarSpan * 0.5
-        let gradBottomY = midY + maxBarSpan * 0.5
-        let barCorner = barWidth * 0.5
-        let stepX = barWidth + gap
-
-        var barsPath = Path()
-        let specCount = spectrum.count
-        var hasAnyBar = false
-        for i in 0..<barCount {
-            let energy = i < specCount ? spectrum[i] : 0.0
-            guard energy > 0.014 else { continue }
-            hasAnyBar = true
-            let clamped = min(max(energy, 0.0), 1.0)
-            let barHeight = max(barWidth * 1.4, CGFloat(clamped) * maxBarSpan)
-            let rect = CGRect(
-                x: startX + CGFloat(i) * stepX,
-                y: midY - barHeight * 0.5,
-                width: barWidth,
-                height: barHeight
-            )
-            barsPath.addRoundedRect(in: rect, cornerSize: CGSize(width: barCorner, height: barCorner))
-        }
-        if hasAnyBar {
-            ctx.fill(
-                barsPath,
-                with: .linearGradient(
-                    Self.waveformGradient,
-                    startPoint: CGPoint(x: 0, y: gradTopY),
-                    endPoint: CGPoint(x: 0, y: gradBottomY)
-                )
-            )
-        }
     }
 
     private func formattedDB(_ db: Double) -> String {
@@ -2972,71 +2907,82 @@ private struct TenBandEQCurveShape: Shape {
     func path(in rect: CGRect) -> Path {
         let w = rect.width
         let h = rect.height
-        let vals = bands.values
-        let n = vals.count
-        guard n >= 2 else { return Path() }
-
+        let n = 10
         let span = max(w - leadingBandInset - trailingBandInset, 1)
-        let points: [CGPoint] = (0..<n).map { i in
-            let x = leadingBandInset + span * (CGFloat(i) / CGFloat(n - 1))
-            let y = yPos(forDB: vals[i], in: h)
-            return CGPoint(x: x, y: y)
-        }
+        let stepX = max(span / CGFloat(n - 1), 0.001)
 
-        var dx = [CGFloat](repeating: 1, count: n - 1)
-        var delta = [CGFloat](repeating: 0, count: n - 1)
-        for i in 0..<(n - 1) {
-            dx[i] = max(points[i + 1].x - points[i].x, 0.001)
-            delta[i] = (points[i + 1].y - points[i].y) / dx[i]
-        }
+        // Zero-allocation stack scratch buffer (10 ys + 9 deltas + 10 tangents = 29 CGFloats)
+        return withUnsafeTemporaryAllocation(of: CGFloat.self, capacity: 29) { buf in
+            let ys = buf.baseAddress!
+            let delta = ys.advanced(by: 10)
+            let m = delta.advanced(by: 9)
 
-        // Smooth C1 horizontal endpoints + Fritsch-Carlson interior tangents
-        var m = [CGFloat](repeating: 0, count: n)
-        m[0] = 0
-        m[n - 1] = 0
-        for i in 1..<(n - 1) {
-            if delta[i - 1] * delta[i] <= 0 {
-                m[i] = 0
-            } else {
-                m[i] = 0.5 * (delta[i - 1] + delta[i])
+            ys[0] = yPos(forDB: bands.b0, in: h)
+            ys[1] = yPos(forDB: bands.b1, in: h)
+            ys[2] = yPos(forDB: bands.b2, in: h)
+            ys[3] = yPos(forDB: bands.b3, in: h)
+            ys[4] = yPos(forDB: bands.b4, in: h)
+            ys[5] = yPos(forDB: bands.b5, in: h)
+            ys[6] = yPos(forDB: bands.b6, in: h)
+            ys[7] = yPos(forDB: bands.b7, in: h)
+            ys[8] = yPos(forDB: bands.b8, in: h)
+            ys[9] = yPos(forDB: bands.b9, in: h)
+
+            for i in 0..<(n - 1) {
+                delta[i] = (ys[i + 1] - ys[i]) / stepX
             }
-        }
 
-        // Enforce strict monotonicity so curve never overshoots or bulges between flat/steep bands
-        for i in 0..<(n - 1) {
-            if abs(delta[i]) < 1e-6 {
-                m[i] = 0
-                m[i + 1] = 0
-            } else {
-                let a = m[i] / delta[i]
-                let b = m[i + 1] / delta[i]
-                let h2 = a * a + b * b
-                if h2 > 9.0 {
-                    let tau = 3.0 / sqrt(h2)
-                    m[i] = tau * a * delta[i]
-                    m[i + 1] = tau * b * delta[i]
+            // Smooth C1 horizontal endpoints + Fritsch-Carlson interior tangents
+            m[0] = 0
+            m[n - 1] = 0
+            for i in 1..<(n - 1) {
+                if delta[i - 1] * delta[i] <= 0 {
+                    m[i] = 0
+                } else {
+                    m[i] = 0.5 * (delta[i - 1] + delta[i])
                 }
             }
+
+            // Enforce strict monotonicity so curve never overshoots or bulges between flat/steep bands
+            for i in 0..<(n - 1) {
+                if abs(delta[i]) < 1e-6 {
+                    m[i] = 0
+                    m[i + 1] = 0
+                } else {
+                    let a = m[i] / delta[i]
+                    let b = m[i + 1] / delta[i]
+                    let h2 = a * a + b * b
+                    if h2 > 9.0 {
+                        let tau = 3.0 / sqrt(h2)
+                        m[i] = tau * a * delta[i]
+                        m[i + 1] = tau * b * delta[i]
+                    }
+                }
+            }
+
+            let firstX = leadingBandInset
+            let lastX = leadingBandInset + span
+            let plotLeft = max(plotHorizontalInset, firstX - 10)
+            let plotRight = min(w - plotHorizontalInset, lastX + 10)
+            let thirdStep = stepX / 3.0
+
+            var path = Path()
+            path.move(to: CGPoint(x: plotLeft, y: ys[0]))
+            path.addLine(to: CGPoint(x: firstX, y: ys[0]))
+
+            for i in 0..<(n - 1) {
+                let x0 = leadingBandInset + CGFloat(i) * stepX
+                let x1 = x0 + stepX
+                let p0 = CGPoint(x: x0, y: ys[i])
+                let p1 = CGPoint(x: x1, y: ys[i + 1])
+                let c1 = CGPoint(x: p0.x + thirdStep, y: p0.y + m[i] * thirdStep)
+                let c2 = CGPoint(x: p1.x - thirdStep, y: p1.y - m[i + 1] * thirdStep)
+                path.addCurve(to: p1, control1: c1, control2: c2)
+            }
+
+            path.addLine(to: CGPoint(x: plotRight, y: ys[n - 1]))
+            return path
         }
-
-        let plotLeft = max(plotHorizontalInset, points[0].x - 10)
-        let plotRight = min(w - plotHorizontalInset, points[n - 1].x + 10)
-
-        var path = Path()
-        path.move(to: CGPoint(x: plotLeft, y: points[0].y))
-        path.addLine(to: points[0])
-
-        for i in 0..<(n - 1) {
-            let p0 = points[i]
-            let p1 = points[i + 1]
-            let step = dx[i] / 3.0
-            let c1 = CGPoint(x: p0.x + step, y: p0.y + m[i] * step)
-            let c2 = CGPoint(x: p1.x - step, y: p1.y - m[i + 1] * step)
-            path.addCurve(to: p1, control1: c1, control2: c2)
-        }
-
-        path.addLine(to: CGPoint(x: plotRight, y: points[n - 1].y))
-        return path
     }
 }
 
@@ -3435,13 +3381,18 @@ private struct PillSliderInteractionView: NSViewRepresentable {
     func updateNSView(_ nsView: PillSliderInteractionNSView, context: Context) {
         let cursorRegionChanged = nsView.isInteractive != isInteractive
             || nsView.excludedButtonFrames != excludedButtonFrames
+        let excludedEmptyChanged = nsView.excludedButtonFrames.isEmpty != excludedButtonFrames.isEmpty
         nsView.isInteractive = isInteractive
         nsView.clickSelectsWhenInactive = clickSelectsWhenInactive
         nsView.excludedButtonFrames = excludedButtonFrames
         nsView.onPreviewRatio = onPreviewRatio
         nsView.onCommitRatio = onCommitRatio
         nsView.onClickInactive = onClickInactive
+        if excludedEmptyChanged {
+            nsView.updateTrackingAreas()
+        }
         if cursorRegionChanged {
+            nsView.resetCursorCache()
             nsView.window?.invalidateCursorRects(for: nsView)
         }
     }
@@ -3467,6 +3418,11 @@ private final class PillSliderInteractionNSView: NSView {
     private var didStartScrubbing = false
     private var dragStartX: CGFloat = 0
     private var lastRatio: Double?
+    private var lastSetCursorWasHand: Bool?
+
+    func resetCursorCache() {
+        lastSetCursorWasHand = nil
+    }
 
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -3508,9 +3464,13 @@ private final class PillSliderInteractionNSView: NSView {
         if let existing = trackingArea {
             removeTrackingArea(existing)
         }
+        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect]
+        if !excludedButtonFrames.isEmpty {
+            options.insert(.mouseMoved)
+        }
         let area = NSTrackingArea(
             rect: .zero,
-            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect],
+            options: options,
             owner: self,
             userInfo: nil
         )
@@ -3530,22 +3490,28 @@ private final class PillSliderInteractionNSView: NSView {
         }
     }
 
-    private func updateCursor(for event: NSEvent) {
-        guard isInteractive else { return }
-        if isTrackingDrag {
+    private func setCursor(isHand: Bool, force: Bool = false) {
+        guard force || lastSetCursorWasHand != isHand else { return }
+        lastSetCursorWasHand = isHand
+        if isHand {
             NSCursor.pointingHand.set()
-            return
-        }
-        let local = convert(event.locationInWindow, from: nil)
-        if isPointExcluded(local) {
-            NSCursor.arrow.set()
         } else {
-            NSCursor.pointingHand.set()
+            NSCursor.arrow.set()
         }
     }
 
+    private func updateCursor(for event: NSEvent, force: Bool = false) {
+        guard isInteractive else { return }
+        if isTrackingDrag {
+            setCursor(isHand: true, force: force)
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        setCursor(isHand: !isPointExcluded(local), force: force)
+    }
+
     override func mouseEntered(with event: NSEvent) {
-        updateCursor(for: event)
+        updateCursor(for: event, force: true)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -3553,10 +3519,11 @@ private final class PillSliderInteractionNSView: NSView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        updateCursor(for: event)
+        updateCursor(for: event, force: true)
     }
 
     override func mouseExited(with event: NSEvent) {
+        lastSetCursorWasHand = nil
         if !isTrackingDrag {
             NSCursor.arrow.set()
         }
@@ -3689,6 +3656,516 @@ private final class NonIBeamCursorShieldNSView: NSView {
 
     override func cursorUpdate(with event: NSEvent) {
         clearIBeamIfNeeded()
+    }
+}
+
+// MARK: - Zero-GPU Core Animation Live Waveform View (52 Pre-Allocated CALayers + 1 KB Shared Gradient Texture)
+
+/// Renders the 52-bar mirrored multicolor FFT spectrum purely via 52 pre-allocated `CALayer` quads
+/// sampling a static 1×256 px shared gradient `CGImage` via `contentsRect`.
+/// - Zero SwiftUI `TimelineView` / `Canvas` / `AttributeGraph` / `Observation` ticks
+/// - Zero RenderBox (`RBLayer`) or Metal (`MTLCommandBuffer` / `IOGPU`) submissions in Droppy (~0% GPU)
+/// - Zero AppKit `NSView` relayout during animation
+/// - Smooth 60 fps interpolation while active, drops to 5 Hz zero-commit idle when silent,
+///   and stops completely (0 Hz) when occluded, hidden, minimized, or detached from a window.
+struct DropletLiveWaveformLayerView: NSViewRepresentable {
+    enum LayoutStyle: Equatable {
+        case notchEQ(mode: DropletEQMode, plotHorizontalInset: CGFloat)
+        case settingsPreview(horizontalInset: CGFloat)
+    }
+
+    let engine: DropletAudioEngine
+    let target: DropletAudioEngine.EQTarget
+    let isPreview: Bool
+    let isWidgetVisible: Bool
+    let layoutStyle: LayoutStyle
+    var onWindowVisibilityChanged: (@MainActor (Bool) -> Void)? = nil
+
+    func makeNSView(context: Context) -> DropletLiveWaveformNSView {
+        let view = DropletLiveWaveformNSView(frame: .zero)
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ nsView: DropletLiveWaveformNSView, context: Context) {
+        nsView.configure(
+            engine: engine,
+            target: target,
+            isPreview: isPreview,
+            isHostVisible: isWidgetVisible,
+            layoutStyle: layoutStyle,
+            onWindowVisibilityChanged: onWindowVisibilityChanged
+        )
+    }
+
+    static func dismantleNSView(_ nsView: DropletLiveWaveformNSView, coordinator: ()) {
+        nsView.teardown()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: DropletLiveWaveformNSView, context: Context) -> CGSize? {
+        CGSize(
+            width: proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 0,
+            height: proposal.height.flatMap { $0.isFinite ? $0 : nil } ?? 0
+        )
+    }
+}
+
+final class DropletLiveWaveformNSView: NSView {
+    private static let barCount = DropletThreeBandEQ.spectrumBarCount
+
+    private static let disabledActions: [String: CAAction] = [
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "frame": NSNull(),
+        "contentsRect": NSNull(),
+        "hidden": NSNull(),
+        "cornerRadius": NSNull(),
+        "opacity": NSNull()
+    ]
+
+    /// Static 1×256 px 1D vertical gradient texture (1 KB total, shared across all waveform views).
+    private static let sharedGradientImage: CGImage? = {
+        let height = 256
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: 1,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+
+        let colors: [CGColor] = [
+            CGColor(colorSpace: colorSpace, components: [253.0 / 255.0, 179.0 / 255.0,  76.0 / 255.0, 1.0])!, // #FDB34C
+            CGColor(colorSpace: colorSpace, components: [234.0 / 255.0, 255.0 / 255.0, 100.0 / 255.0, 1.0])!, // #EAFF64
+            CGColor(colorSpace: colorSpace, components: [ 39.0 / 255.0, 249.0 / 255.0, 153.0 / 255.0, 1.0])!, // #27F999
+            CGColor(colorSpace: colorSpace, components: [106.0 / 255.0, 249.0 / 255.0, 255.0 / 255.0, 1.0])!, // #6AF9FF
+            CGColor(colorSpace: colorSpace, components: [  0.0 / 255.0, 178.0 / 255.0, 255.0 / 255.0, 1.0])!, // #00B2FF
+            CGColor(colorSpace: colorSpace, components: [106.0 / 255.0, 249.0 / 255.0, 255.0 / 255.0, 1.0])!, // #6AF9FF
+            CGColor(colorSpace: colorSpace, components: [ 39.0 / 255.0, 249.0 / 255.0, 153.0 / 255.0, 1.0])!, // #27F999
+            CGColor(colorSpace: colorSpace, components: [234.0 / 255.0, 255.0 / 255.0, 100.0 / 255.0, 1.0])!, // #EAFF64
+            CGColor(colorSpace: colorSpace, components: [253.0 / 255.0, 179.0 / 255.0,  76.0 / 255.0, 1.0])!  // #FDB34C
+        ]
+        let locations: [CGFloat] = [0.000, 0.125, 0.250, 0.375, 0.500, 0.625, 0.750, 0.875, 1.000]
+        guard let gradient = CGGradient(
+            colorsSpace: colorSpace,
+            colors: colors as CFArray,
+            locations: locations
+        ) else { return nil }
+
+        ctx.drawLinearGradient(
+            gradient,
+            start: CGPoint(x: 0, y: 0),
+            end: CGPoint(x: 0, y: CGFloat(height)),
+            options: []
+        )
+        return ctx.makeImage()
+    }()
+
+    private weak var engine: DropletAudioEngine?
+    private var target: DropletAudioEngine.EQTarget = .master
+    private var isPreview: Bool = false
+    private var isHostVisible: Bool = true
+    private var layoutStyle: DropletLiveWaveformLayerView.LayoutStyle = .notchEQ(mode: .basic, plotHorizontalInset: 12)
+    private var onWindowVisibilityChanged: (@MainActor (Bool) -> Void)?
+
+    private var barLayers: [CALayer] = []
+    private var lastHeights = [CGFloat](repeating: -1, count: barCount)
+    private var lastHidden = [Bool](repeating: true, count: barCount)
+    private let scratch = DropletSpectrumScratchBuffer()
+
+    // Cached layout geometry (recomputed only on bounds / style change)
+    private var cachedBoundsSize: CGSize = .zero
+    private var cachedLayoutStyle: DropletLiveWaveformLayerView.LayoutStyle?
+    private var cachedBarWidth: CGFloat = 2.8
+    private var cachedMaxBarSpan: CGFloat = 1
+    private var cachedMinBarHeight: CGFloat = 3.92
+
+    nonisolated(unsafe) private var timer: Timer?
+    private var isIdlePolling = false
+    private var lastReportedVisibility: Bool?
+    nonisolated(unsafe) private var windowObservers: [NSObjectProtocol] = []
+
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupLayers()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupLayers()
+    }
+
+    deinit {
+        timer?.invalidate()
+        timer = nil
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+    }
+
+    func teardown() {
+        stopTimer()
+        removeWindowObservers()
+        reportVisibility(false)
+    }
+
+    private func setupLayers() {
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        let root = CALayer()
+        root.actions = Self.disabledActions
+        self.layer = root
+
+        let gradImg = Self.sharedGradientImage
+        barLayers.reserveCapacity(Self.barCount)
+        for _ in 0..<Self.barCount {
+            let bar = CALayer()
+            bar.contents = gradImg
+            bar.contentsGravity = .resize
+            bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            bar.masksToBounds = true
+            bar.isOpaque = false
+            bar.allowsEdgeAntialiasing = false
+            bar.actions = Self.disabledActions
+            bar.isHidden = true
+            root.addSublayer(bar)
+            barLayers.append(bar)
+        }
+    }
+
+    func configure(
+        engine: DropletAudioEngine,
+        target: DropletAudioEngine.EQTarget,
+        isPreview: Bool,
+        isHostVisible: Bool,
+        layoutStyle: DropletLiveWaveformLayerView.LayoutStyle,
+        onWindowVisibilityChanged: (@MainActor (Bool) -> Void)?
+    ) {
+        let styleChanged = self.layoutStyle != layoutStyle
+        let previewChanged = self.isPreview != isPreview
+        let targetChanged = self.target != target
+
+        self.engine = engine
+        self.target = target
+        self.isPreview = isPreview
+        self.isHostVisible = isHostVisible
+        self.layoutStyle = layoutStyle
+        self.onWindowVisibilityChanged = onWindowVisibilityChanged
+
+        if styleChanged {
+            updateBarGeometry(force: true)
+        }
+        if isPreview {
+            stopTimer()
+            renderStaticPreviewIfNeeded()
+        } else {
+            if previewChanged || targetChanged {
+                for i in 0..<Self.barCount {
+                    lastHeights[i] = -1
+                }
+            }
+            syncPlaybackState()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        updateBarGeometry(force: false)
+        if isPreview {
+            renderStaticPreviewIfNeeded()
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        removeWindowObservers()
+        if newWindow == nil {
+            stopTimer()
+            reportVisibility(false)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        installWindowObservers()
+        if isPreview {
+            renderStaticPreviewIfNeeded()
+        } else {
+            syncPlaybackState()
+        }
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        syncPlaybackState()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        syncPlaybackState()
+    }
+
+    private func installWindowObservers() {
+        removeWindowObservers()
+        guard let win = window else { return }
+        let nc = NotificationCenter.default
+        let names: [NSNotification.Name] = [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.willCloseNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification
+        ]
+        windowObservers = names.map { name in
+            nc.addObserver(forName: name, object: win, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.syncPlaybackState()
+                }
+            }
+        }
+    }
+
+    private func removeWindowObservers() {
+        let nc = NotificationCenter.default
+        for obs in windowObservers {
+            nc.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+    }
+
+    private var isEffectivelyVisible: Bool {
+        guard isHostVisible, !isHiddenOrHasHiddenAncestor, let win = window else { return false }
+        guard win.isVisible, !win.isMiniaturized else { return false }
+        return win.occlusionState.contains(.visible)
+    }
+
+    private func reportVisibility(_ visible: Bool) {
+        guard lastReportedVisibility != visible else { return }
+        lastReportedVisibility = visible
+        onWindowVisibilityChanged?(visible)
+    }
+
+    private func syncPlaybackState() {
+        guard !isPreview else {
+            stopTimer()
+            return
+        }
+        let visible = isEffectivelyVisible
+        reportVisibility(visible)
+        if visible {
+            if timer == nil {
+                startTimer(idle: false)
+                tick()
+            }
+        } else {
+            stopTimer()
+        }
+    }
+
+    private func startTimer(idle: Bool) {
+        timer?.invalidate()
+        isIdlePolling = idle
+        let interval: TimeInterval = idle ? 0.20 : (1.0 / 60.0)
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.tick()
+            }
+        }
+        t.tolerance = idle ? 0.05 : 0.002
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+        isIdlePolling = false
+    }
+
+    private func updateBarGeometry(force: Bool) {
+        let size = bounds.size
+        guard size.width > 1, size.height > 1 else { return }
+        if !force && cachedBoundsSize == size && cachedLayoutStyle == layoutStyle { return }
+        cachedBoundsSize = size
+        cachedLayoutStyle = layoutStyle
+
+        let w = size.width
+        let h = size.height
+        let midY = h * 0.5
+        let targetBarWidth: CGFloat = 2.8
+        let targetGap: CGFloat = 1.9
+        let targetSpan = targetBarWidth * CGFloat(Self.barCount) + targetGap * CGFloat(Self.barCount - 1)
+
+        let barWidth: CGFloat
+        let gap: CGFloat
+        let startX: CGFloat
+
+        switch layoutStyle {
+        case .notchEQ(let mode, let plotHorizontalInset):
+            let plotLeft: CGFloat
+            let plotRight: CGFloat
+            if mode == .advanced {
+                let leadingInset = max(20, w * 0.072)
+                let trailingInset = max(36, w * 0.122)
+                plotLeft = max(plotHorizontalInset, leadingInset - 5)
+                plotRight = min(w - plotHorizontalInset, (w - trailingInset) + 5)
+            } else {
+                plotLeft = plotHorizontalInset
+                plotRight = max(w - plotHorizontalInset, plotLeft + 1)
+            }
+            let plotWidth = max(plotRight - plotLeft, 1)
+            let scale = (mode == .advanced || plotWidth < targetSpan) ? (plotWidth / targetSpan) : 1.0
+            barWidth = targetBarWidth * scale
+            gap = targetGap * scale
+            let totalBarsWidth = barWidth * CGFloat(Self.barCount) + gap * CGFloat(Self.barCount - 1)
+            startX = mode == .advanced
+                ? (plotLeft + (plotWidth - totalBarsWidth) * 0.5)
+                : ((w - totalBarsWidth) * 0.5)
+
+        case .settingsPreview(let horizontalInset):
+            let plotWidth = max(w - horizontalInset * 2, 1)
+            let scale = plotWidth < targetSpan ? (plotWidth / targetSpan) : 1.0
+            barWidth = targetBarWidth * scale
+            gap = targetGap * scale
+            let totalBarsWidth = barWidth * CGFloat(Self.barCount) + gap * CGFloat(Self.barCount - 1)
+            startX = (w - totalBarsWidth) * 0.5
+        }
+
+        cachedBarWidth = barWidth
+        cachedMaxBarSpan = max(h - 10, 1)
+        cachedMinBarHeight = barWidth * 1.4
+        let stepX = barWidth + gap
+        let halfBarW = barWidth * 0.5
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for i in 0..<Self.barCount {
+            let bar = barLayers[i]
+            bar.position = CGPoint(x: startX + CGFloat(i) * stepX + halfBarW, y: midY)
+            bar.cornerRadius = halfBarW
+            lastHeights[i] = -1
+        }
+        CATransaction.commit()
+    }
+
+    private func renderStaticPreviewIfNeeded() {
+        updateBarGeometry(force: false)
+        guard cachedBoundsSize.width > 1, cachedBoundsSize.height > 1 else { return }
+        applySpectrum(DropletThreeBandEQ.defaultSpectrumFloat)
+    }
+
+    private func tick() {
+        guard isEffectivelyVisible else {
+            syncPlaybackState()
+            return
+        }
+        guard let engine else { return }
+        guard cachedBoundsSize.width > 1, cachedBoundsSize.height > 1 else {
+            updateBarGeometry(force: false)
+            return
+        }
+
+        let hasSignal = engine.copyLiveSpectrum(
+            for: target,
+            isPreview: false,
+            into: &scratch.target
+        )
+        let anyVisible = scratch.advance(
+            at: Date(),
+            hasSignal: hasSignal,
+            immediate: false
+        )
+
+        if anyVisible {
+            if isIdlePolling {
+                startTimer(idle: false)
+            }
+            applySpectrum(scratch.display)
+        } else {
+            hideAllBarsIfNeeded()
+            if !isIdlePolling {
+                startTimer(idle: true)
+            }
+        }
+    }
+
+    private func hideAllBarsIfNeeded() {
+        var needsCommit = false
+        for i in 0..<Self.barCount where !lastHidden[i] {
+            needsCommit = true
+            break
+        }
+        guard needsCommit else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for i in 0..<Self.barCount where !lastHidden[i] {
+            barLayers[i].isHidden = true
+            lastHidden[i] = true
+            lastHeights[i] = 0
+        }
+        CATransaction.commit()
+    }
+
+    private func applySpectrum(_ spectrum: [Float]) {
+        let barW = cachedBarWidth
+        let maxSpan = cachedMaxBarSpan
+        let minH = cachedMinBarHeight
+        let invMaxSpan = 1.0 / maxSpan
+        let count = min(spectrum.count, Self.barCount)
+
+        // First pass: check whether any bar actually changed enough to warrant a CATransaction
+        var anyDirty = false
+        for i in 0..<count {
+            let energy = spectrum[i]
+            if energy <= 0.014 {
+                if !lastHidden[i] { anyDirty = true; break }
+            } else {
+                let clamped = min(max(energy, 0.0), 1.0)
+                let h = max(minH, CGFloat(clamped) * maxSpan)
+                if lastHidden[i] || abs(h - lastHeights[i]) >= 0.25 {
+                    anyDirty = true
+                    break
+                }
+            }
+        }
+        guard anyDirty else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for i in 0..<count {
+            let energy = spectrum[i]
+            let bar = barLayers[i]
+            if energy <= 0.014 {
+                if !lastHidden[i] {
+                    bar.isHidden = true
+                    lastHidden[i] = true
+                    lastHeights[i] = 0
+                }
+                continue
+            }
+            let clamped = min(max(energy, 0.0), 1.0)
+            let h = max(minH, CGFloat(clamped) * maxSpan)
+            if !lastHidden[i] && abs(h - lastHeights[i]) < 0.25 {
+                continue
+            }
+            let hFrac = min(max(h * invMaxSpan, 0.001), 1.0)
+            if lastHidden[i] {
+                bar.isHidden = false
+                lastHidden[i] = false
+            }
+            bar.bounds = CGRect(x: 0, y: 0, width: barW, height: h)
+            bar.contentsRect = CGRect(x: 0, y: 0.5 - hFrac * 0.5, width: 1.0, height: hFrac)
+            lastHeights[i] = h
+        }
+        CATransaction.commit()
     }
 }
 

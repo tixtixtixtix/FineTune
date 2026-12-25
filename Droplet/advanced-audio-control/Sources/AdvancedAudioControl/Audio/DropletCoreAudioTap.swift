@@ -4,21 +4,37 @@
 //
 //  Per-app CoreAudio process tap controller using 100% public macOS 14.2+ CoreAudio APIs.
 //  Forked from FineTune's ProcessTapController architecture: routes individual app audio
-//  through a private aggregate device with RT-safe gain ramping (up to 200% + SoftLimiter),
-//  mute, 3-band/10-band biquad EQ, and a real-time zero-allocation 512-point vDSP FFT
+//  through a private aggregate device with RT-safe SIMD gain & ramping (up to 200% + SoftLimiter),
+//  mute, 3-band/10-band biquad EQ, and an on-demand zero-allocation 512-point vDSP FFT
 //  spectrum analyzer feeding the 52-bar AirPods-style live waveform.
 //
 //  IMPORTANT (Swift 6 Concurrency):
-//  All CoreAudio HAL I/O callback closures MUST be created in a `nonisolated` context on a
-//  non-actor-isolated `DropletTapRenderState` object so Swift 6 never inserts a MainActor
-//  isolation check (`_swift_task_checkIsolatedSwift`) on the real-time HAL I/O thread.
+//  - CoreAudio HAL I/O callback uses a `nonisolated` C-convention `AudioDeviceIOProc` directly
+//    on the HAL real-time thread (zero GCD `dispatch_sync` priority inversion, zero actor checks).
+//  - Tap lifecycle IPC (`activate`, `switchDevice`, `invalidate`) runs on a dedicated serial
+//    background queue so CoreAudio HAL calls never stall Droppy's MainActor.
 //
 
 import Accelerate
 import AudioToolbox
 import Foundation
+import os
 
-// MARK: - Non-Actor Real-Time Audio Render State (Zero Allocation / Zero Locks on HAL Thread)
+// MARK: - Tap Mode
+
+/// Distinguishes passive read-only FFT monitoring (`.unmuted`, zero playback interception) from
+/// active per-app DSP/routing/gain control (`.mutedWhenTapped` through an output sub-device).
+enum DropletTapMode: Equatable, Sendable {
+    /// Read-only `.unmuted` process tap with NO output sub-device. Used when an app only needs
+    /// Live Waveform visualization (Settings preview or flat/unity EQ view) so native playback,
+    /// AirPods Spatial Audio / Dolby Atmos, and Bluetooth timing remain 100% untouched.
+    case passiveMonitor
+    /// Active `.mutedWhenTapped` tap routing the app through our private aggregate output device
+    /// for per-app gain, boost, mute, EQ, or custom output routing.
+    case activeProcessing
+}
+
+// MARK: - Non-Actor Real-Time Audio Render State (Zero Allocation / Wait-Free on HAL Thread)
 
 private final class DropletTapRenderState: @unchecked Sendable {
     static let fftSize: Int = 512
@@ -26,12 +42,53 @@ private final class DropletTapRenderState: @unchecked Sendable {
     static let halfN: Int = 256
     static let barCount: Int = DropletThreeBandEQ.spectrumBarCount
 
-    var targetGain: Float = 1.0
-    var currentGain: Float = 1.0
-    var isMuted: Bool = false
-    var peakLevel: Float = 0.0
-    var rampCoefficient: Float = 0.002
     let eqProcessor: DropletBiquadEQProcessor
+
+    // Control -> RT wait-free parameter snapshot (locked only for tiny scalar copies; RT uses trylock)
+    private var paramLock = os_unfair_lock_s()
+    private var sharedTargetGain: Float = 1.0
+    private var sharedIsMuted: Bool = false
+    private var sharedForceSilence: Bool = false
+    private var sharedIsPassiveMonitor: Bool = false
+    private var sharedSpectrumActive: Bool = false
+    private var sharedSoftLimiterEnabled: Bool = true
+    private var sharedLowMidNoiseAmount: Float = Float(DropletWaveformSensitivityConfig.default.lowMidNoise)
+    private var sharedRampCoefficient: Float = 0.002
+    private var sharedSensitivity: [Float] = Array(
+        repeating: Float(DropletWaveformSensitivityConfig.default.globalSensitivity),
+        count: DropletThreeBandEQ.spectrumBarCount
+    )
+    private var sharedSensitivityDirty: Bool = false
+    private var sharedParamGeneration: UInt64 = 0
+
+    // RT-thread-only control shadows
+    private var rtParamGeneration: UInt64 = 0
+    private var rtTargetGain: Float = 1.0
+    private var rtCurrentGain: Float = 1.0
+    private var rtIsMuted: Bool = false
+    private var rtForceSilence: Bool = false
+    private var rtIsPassiveMonitor: Bool = false
+    private var rtSpectrumActive: Bool = false
+    private var rtSoftLimiterEnabled: Bool = true
+    private var rtLowMidNoiseAmount: Float = Float(DropletWaveformSensitivityConfig.default.lowMidNoise)
+    private var rtRampCoefficient: Float = 0.002
+    private var rtPeakLevel: Float = 0.0
+
+    // 40 ms half-cosine soft-start output gate (hides CoreAudio HAL 160 ms prime-buffer step
+    // discontinuity on tap startup and post-idle resume; re-arms after 200 ms of silence/mute).
+    // Phase: 0 = armed (output muted), 1 = ramping (half-cosine 0 -> 1), 2 = open (passthrough).
+    private var rtGatePhase: UInt8 = 0
+    private var rtGateProgress: Float = 0.0
+    private var rtGateSilentSamples: Int32 = 0
+    private var rtGateRampSamples: Float = 1_920.0
+    private var rtGateSilenceHoldSamples: Int32 = 9_600
+    private static let outputGateSilenceThreshold: Float = 0.0001
+
+    // RT -> MainActor wait-free spectrum snapshot (trylock on RT, lock on MainActor for 208-byte copy)
+    private var spectrumLock = os_unfair_lock_s()
+    private var publishedPeakLevel: Float = 0.0
+    private var publishedHasSignal: Bool = false
+    private let publishedBandLevels: UnsafeMutablePointer<Float>
 
     // Pre-allocated RT-safe vDSP FFT buffers (never allocated or resized in renderAudio)
     private let fftSetup: FFTSetup?
@@ -44,14 +101,12 @@ private final class DropletTapRenderState: @unchecked Sendable {
     private let bandLevels: UnsafeMutablePointer<Float>
     private let binStarts: UnsafeMutablePointer<Int>
     private let binEnds: UnsafeMutablePointer<Int>
-    private let barWeights: UnsafeMutablePointer<Float>
+    private let barWeightDB: UnsafeMutablePointer<Float>
     private let sensitivityMultipliers: UnsafeMutablePointer<Float>
     private let lowMidNoiseWeights: UnsafeMutablePointer<Float>
     private let barNoiseState: UnsafeMutablePointer<Float>
 
-    var lowMidNoiseAmount: Float = Float(DropletWaveformSensitivityConfig.default.lowMidNoise)
     private var noiseSeed: UInt32 = 0x6D2B_79F5
-
     private var ringWriteIndex: Int = 0
     private var samplesSinceFFT: Int = 0
     private var sampleRate: Double
@@ -61,6 +116,7 @@ private final class DropletTapRenderState: @unchecked Sendable {
         self.eqProcessor = DropletBiquadEQProcessor(sampleRate: sampleRate)
         self.fftSetup = vDSP_create_fftsetup(Self.log2n, FFTRadix(kFFTRadix2))
 
+        self.publishedBandLevels = .allocate(capacity: Self.barCount)
         self.ringBuffer = .allocate(capacity: Self.fftSize)
         self.window = .allocate(capacity: Self.fftSize)
         self.windowed = .allocate(capacity: Self.fftSize)
@@ -70,11 +126,12 @@ private final class DropletTapRenderState: @unchecked Sendable {
         self.bandLevels = .allocate(capacity: Self.barCount)
         self.binStarts = .allocate(capacity: Self.barCount)
         self.binEnds = .allocate(capacity: Self.barCount)
-        self.barWeights = .allocate(capacity: Self.barCount)
+        self.barWeightDB = .allocate(capacity: Self.barCount)
         self.sensitivityMultipliers = .allocate(capacity: Self.barCount)
         self.lowMidNoiseWeights = .allocate(capacity: Self.barCount)
         self.barNoiseState = .allocate(capacity: Self.barCount)
 
+        publishedBandLevels.initialize(repeating: 0, count: Self.barCount)
         ringBuffer.initialize(repeating: 0, count: Self.fftSize)
         window.initialize(repeating: 0, count: Self.fftSize)
         windowed.initialize(repeating: 0, count: Self.fftSize)
@@ -84,7 +141,7 @@ private final class DropletTapRenderState: @unchecked Sendable {
         bandLevels.initialize(repeating: 0, count: Self.barCount)
         binStarts.initialize(repeating: 1, count: Self.barCount)
         binEnds.initialize(repeating: 1, count: Self.barCount)
-        barWeights.initialize(repeating: 1, count: Self.barCount)
+        barWeightDB.initialize(repeating: 0, count: Self.barCount)
         sensitivityMultipliers.initialize(
             repeating: Float(DropletWaveformSensitivityConfig.default.globalSensitivity),
             count: Self.barCount
@@ -107,13 +164,14 @@ private final class DropletTapRenderState: @unchecked Sendable {
         }
 
         vDSP_hann_window(window, vDSP_Length(Self.fftSize), Int32(vDSP_HANN_NORM))
-        recomputeLogBins(for: sampleRate)
+        recomputeLogBinsAndCadence(for: sampleRate)
     }
 
     deinit {
         if let fftSetup {
             vDSP_destroy_fftsetup(fftSetup)
         }
+        publishedBandLevels.deallocate()
         ringBuffer.deallocate()
         window.deallocate()
         windowed.deallocate()
@@ -123,44 +181,156 @@ private final class DropletTapRenderState: @unchecked Sendable {
         bandLevels.deallocate()
         binStarts.deallocate()
         binEnds.deallocate()
-        barWeights.deallocate()
+        barWeightDB.deallocate()
         sensitivityMultipliers.deallocate()
         lowMidNoiseWeights.deallocate()
         barNoiseState.deallocate()
     }
 
-    @inline(__always)
-    private func nextUnitRandomSigned() -> Float {
-        var x = noiseSeed
-        x ^= x << 13
-        x ^= x >> 17
-        x ^= x << 5
-        noiseSeed = x
-        // Map UInt32 uniformly into [-1.0, +1.0] without allocation
-        let unit = Float(x & 0x00FF_FFFF) / Float(0x00FF_FFFF)
-        return unit * 2.0 - 1.0
+    // MARK: - Control Thread Parameter Setters
+
+    var targetGain: Float {
+        get {
+            os_unfair_lock_lock(&paramLock)
+            let v = sharedTargetGain
+            os_unfair_lock_unlock(&paramLock)
+            return v
+        }
+        set {
+            let clamped = newValue.isFinite ? min(max(newValue, 0.0), 2.0) : 1.0
+            os_unfair_lock_lock(&paramLock)
+            if sharedTargetGain != clamped {
+                sharedTargetGain = clamped
+                sharedParamGeneration &+= 1
+            }
+            os_unfair_lock_unlock(&paramLock)
+        }
     }
 
-    /// Lock-free RT-safe update of the 52 per-bar waveform sensitivity multipliers + low/low-mid noise.
+    var isMuted: Bool {
+        get {
+            os_unfair_lock_lock(&paramLock)
+            let v = sharedIsMuted
+            os_unfair_lock_unlock(&paramLock)
+            return v
+        }
+        set {
+            os_unfair_lock_lock(&paramLock)
+            if sharedIsMuted != newValue {
+                sharedIsMuted = newValue
+                sharedParamGeneration &+= 1
+            }
+            os_unfair_lock_unlock(&paramLock)
+        }
+    }
+
+    var isSpectrumActive: Bool {
+        get {
+            os_unfair_lock_lock(&paramLock)
+            let v = sharedSpectrumActive
+            os_unfair_lock_unlock(&paramLock)
+            return v
+        }
+        set {
+            os_unfair_lock_lock(&paramLock)
+            if sharedSpectrumActive != newValue {
+                sharedSpectrumActive = newValue
+                sharedParamGeneration &+= 1
+            }
+            os_unfair_lock_unlock(&paramLock)
+
+            if !newValue {
+                os_unfair_lock_lock(&spectrumLock)
+                publishedHasSignal = false
+                publishedBandLevels.update(repeating: 0, count: Self.barCount)
+                os_unfair_lock_unlock(&spectrumLock)
+            }
+        }
+    }
+
+    var isSoftLimiterEnabled: Bool {
+        get {
+            os_unfair_lock_lock(&paramLock)
+            let v = sharedSoftLimiterEnabled
+            os_unfair_lock_unlock(&paramLock)
+            return v
+        }
+        set {
+            os_unfair_lock_lock(&paramLock)
+            if sharedSoftLimiterEnabled != newValue {
+                sharedSoftLimiterEnabled = newValue
+                sharedParamGeneration &+= 1
+            }
+            os_unfair_lock_unlock(&paramLock)
+        }
+    }
+
+    var isForceSilenced: Bool {
+        get {
+            os_unfair_lock_lock(&paramLock)
+            let v = sharedForceSilence
+            os_unfair_lock_unlock(&paramLock)
+            return v
+        }
+        set {
+            os_unfair_lock_lock(&paramLock)
+            if sharedForceSilence != newValue {
+                sharedForceSilence = newValue
+                sharedParamGeneration &+= 1
+            }
+            os_unfair_lock_unlock(&paramLock)
+        }
+    }
+
+    var peakLevel: Float {
+        os_unfair_lock_lock(&spectrumLock)
+        let v = publishedPeakLevel
+        os_unfair_lock_unlock(&spectrumLock)
+        return v
+    }
+
     func updateSensitivityMultipliers(_ values: [Float], lowMidNoise: Float) {
+        let clampedNoise = lowMidNoise.isFinite ? min(max(lowMidNoise, 0.0), 1.0) : 0.0
+        os_unfair_lock_lock(&paramLock)
         let count = min(values.count, Self.barCount)
         for i in 0..<count {
             let v = values[i]
-            sensitivityMultipliers[i] = v.isFinite ? max(v, 0.05) : 1.0
+            sharedSensitivity[i] = v.isFinite ? max(v, 0.05) : 1.0
         }
-        lowMidNoiseAmount = lowMidNoise.isFinite ? min(max(lowMidNoise, 0.0), 1.0) : 0.0
+        sharedLowMidNoiseAmount = clampedNoise
+        sharedSensitivityDirty = true
+        sharedParamGeneration &+= 1
+        os_unfair_lock_unlock(&paramLock)
     }
 
-    /// Recomputes logarithmic frequency-bin ranges (`45 Hz` -> `16 kHz`) across all 52 spectrum bars.
-    /// Called only on setup / sample-rate changes before `AudioDeviceStart`.
-    func updateSampleRate(_ rate: Double) {
+    /// Called before `AudioDeviceStart` on `lifecycleQueue`.
+    func configureForSampleRate(_ rate: Double, passiveMonitor: Bool) {
         let validRate = rate > 8_000 ? rate : 48_000
         sampleRate = validRate
         eqProcessor.updateSampleRate(validRate)
-        recomputeLogBins(for: validRate)
+        recomputeLogBinsAndCadence(for: validRate)
+
+        let ramp = Float(1.0 - exp(-1.0 / max(validRate * 0.015, 1.0)))
+        os_unfair_lock_lock(&paramLock)
+        sharedRampCoefficient = ramp
+        sharedIsPassiveMonitor = passiveMonitor
+        sharedForceSilence = false
+        rtRampCoefficient = ramp
+        rtIsPassiveMonitor = passiveMonitor
+        rtForceSilence = false
+        rtTargetGain = sharedTargetGain
+        rtIsMuted = sharedIsMuted
+        rtCurrentGain = sharedIsMuted ? 0.0 : sharedTargetGain
+        rtGatePhase = 0
+        rtGateProgress = 0.0
+        rtGateSilentSamples = 0
+        rtGateRampSamples = Float(validRate * 0.040)
+        rtGateSilenceHoldSamples = Int32(validRate * 0.200)
+        sharedParamGeneration &+= 1
+        os_unfair_lock_unlock(&paramLock)
     }
 
-    private func recomputeLogBins(for rate: Double) {
+    private func recomputeLogBinsAndCadence(for rate: Double) {
         let minFreq = 45.0
         let maxFreq = min(16_000.0, rate * 0.45)
         let logMin = log2(minFreq)
@@ -179,69 +349,352 @@ private final class DropletTapRenderState: @unchecked Sendable {
             binStarts[bar] = startBin
             binEnds[bar] = endBin
 
-            // Pink-noise tilt compensation (~+2.6 dB/octave) so bass, vocals, and treble balance cleanly
+            // Pink-noise tilt compensation (+2.1 dB/octave) precomputed directly in dB
             let octavesAboveMin = max(0.0, log2(centerFreq / minFreq))
-            barWeights[bar] = Float(pow(10.0, (octavesAboveMin * 2.1) / 20.0))
+            barWeightDB[bar] = Float(octavesAboveMin * 2.1)
         }
     }
 
-    /// Lock-free snapshot of the 52 live FFT bars (aligned Float reads are atomic on ARM64/x86-64).
-    func copySpectrum() -> [Double] {
-        if isMuted || peakLevel < 0.002 {
+    // MARK: - Zero-Allocation Spectrum Snapshots (MainActor Read)
+
+    /// Copies the 52 live FFT bars directly into `buffer` without heap allocations.
+    /// Returns `true` if any bar is non-zero; returns `false` immediately when muted/silent.
+    func copySpectrum(into buffer: inout [Float]) -> Bool {
+        if buffer.count != Self.barCount {
+            buffer = [Float](repeating: 0, count: Self.barCount)
+        }
+        os_unfair_lock_lock(&spectrumLock)
+        let active = publishedHasSignal && publishedPeakLevel >= 0.002
+        if active {
+            buffer.withUnsafeMutableBufferPointer { dst in
+                guard let base = dst.baseAddress else { return }
+                memcpy(base, publishedBandLevels, Self.barCount * MemoryLayout<Float>.size)
+            }
+        }
+        os_unfair_lock_unlock(&spectrumLock)
+        if !active {
+            for i in 0..<Self.barCount { buffer[i] = 0 }
+        }
+        return active
+    }
+
+    /// Element-wise max into `buffer` for Master EQ without allocating temporary arrays.
+    /// Returns `true` if this tap contributed any non-zero energy.
+    func accumulateMaxSpectrum(into buffer: inout [Float]) -> Bool {
+        if buffer.count != Self.barCount {
+            buffer = [Float](repeating: 0, count: Self.barCount)
+        }
+        os_unfair_lock_lock(&spectrumLock)
+        let active = publishedHasSignal && publishedPeakLevel >= 0.002
+        if active {
+            for i in 0..<Self.barCount {
+                let v = publishedBandLevels[i]
+                if v > buffer[i] { buffer[i] = v }
+            }
+        }
+        os_unfair_lock_unlock(&spectrumLock)
+        return active
+    }
+
+    /// Convenience snapshot for infrequent MCP diagnostics.
+    func copySpectrumDoubles() -> [Double] {
+        var tmp = [Float](repeating: 0, count: Self.barCount)
+        guard copySpectrum(into: &tmp) else {
             return DropletThreeBandEQ.idleSpectrum
         }
-        var out = [Double](repeating: 0.0, count: Self.barCount)
-        for i in 0..<Self.barCount {
-            let v = Double(bandLevels[i])
-            out[i] = v < 0.01 ? 0.0 : min(v, 1.0)
-        }
-        return out
+        return tmp.map { $0 < 0.01 ? 0.0 : min(Double($0), 1.0) }
     }
 
-    /// Creates a completely nonisolated AudioDeviceIOProcBlock (zero actor isolation checks on RT thread).
-    static func createIOProc(
+    // MARK: - Direct HAL Real-Time C Callback (Zero GCD Handoff / Zero Actor Checks)
+
+    private static let halIOProc: AudioDeviceIOProc = { _, _, inInputData, _, outOutputData, _, inClientData in
+        guard let inClientData else { return noErr }
+        let state = Unmanaged<DropletTapRenderState>.fromOpaque(inClientData).takeUnretainedValue()
+        state.renderAudio(input: inInputData, output: outOutputData)
+        return noErr
+    }
+
+    static func createDirectIOProc(
         on deviceID: AudioDeviceID,
-        queue: DispatchQueue,
         state: DropletTapRenderState
-    ) -> (OSStatus, AudioDeviceIOProcID?) {
+    ) -> (OSStatus, AudioDeviceIOProcID?, UnsafeMutableRawPointer?) {
         var procID: AudioDeviceIOProcID?
-        let status = AudioDeviceCreateIOProcIDWithBlock(&procID, deviceID, queue) { _, inInputData, _, outOutputData, _ in
-            state.renderAudio(input: inInputData, output: outOutputData)
+        let retained = Unmanaged.passRetained(state)
+        let clientData = retained.toOpaque()
+        let status = AudioDeviceCreateIOProcID(deviceID, halIOProc, clientData, &procID)
+        if status != noErr || procID == nil {
+            retained.release()
+            return (status, nil, nil)
         }
-        return (status, procID)
+        return (status, procID, clientData)
     }
 
-    // MARK: - Real-Time Audio Callback (Zero Allocation / Zero Locks / Zero Actor Checks)
+    static func releaseDirectIOProcClientData(_ clientData: UnsafeMutableRawPointer?) {
+        guard let clientData else { return }
+        Unmanaged<DropletTapRenderState>.fromOpaque(clientData).release()
+    }
+
+    // MARK: - Real-Time Audio Callback (Zero Allocation / Wait-Free / Zero Actor Checks)
+
+    @inline(__always)
+    private func syncParametersFromControl() {
+        guard os_unfair_lock_trylock(&paramLock) else { return }
+        if sharedParamGeneration != rtParamGeneration {
+            let wasSpectrumActive = rtSpectrumActive
+            rtTargetGain = sharedTargetGain
+            rtIsMuted = sharedIsMuted
+            rtForceSilence = sharedForceSilence
+            rtIsPassiveMonitor = sharedIsPassiveMonitor
+            rtSpectrumActive = sharedSpectrumActive
+            rtSoftLimiterEnabled = sharedSoftLimiterEnabled
+            rtLowMidNoiseAmount = sharedLowMidNoiseAmount
+            rtRampCoefficient = sharedRampCoefficient
+            if sharedSensitivityDirty {
+                for i in 0..<Self.barCount {
+                    sensitivityMultipliers[i] = sharedSensitivity[i]
+                }
+                sharedSensitivityDirty = false
+            }
+            rtParamGeneration = sharedParamGeneration
+            os_unfair_lock_unlock(&paramLock)
+
+            if wasSpectrumActive && !rtSpectrumActive {
+                ringWriteIndex = 0
+                samplesSinceFFT = 0
+                bandLevels.update(repeating: 0, count: Self.barCount)
+                barNoiseState.update(repeating: 0, count: Self.barCount)
+            }
+        } else {
+            os_unfair_lock_unlock(&paramLock)
+        }
+    }
+
+    @inline(__always)
+    private func nextUnitRandomSigned() -> Float {
+        var x = noiseSeed
+        x ^= x << 13
+        x ^= x >> 17
+        x ^= x << 5
+        noiseSeed = x
+        let unit = Float(x & 0x00FF_FFFF) / Float(0x00FF_FFFF)
+        return unit * 2.0 - 1.0
+    }
 
     func renderAudio(
         input: UnsafePointer<AudioBufferList>,
         output: UnsafeMutablePointer<AudioBufferList>
     ) {
+        syncParametersFromControl()
+
         let inList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         let outList = UnsafeMutableAudioBufferListPointer(output)
         let inputBufferCount = inList.count
         let outputBufferCount = outList.count
-        guard inputBufferCount > 0, outputBufferCount > 0 else { return }
 
-        if isMuted {
-            for outIdx in 0..<outputBufferCount {
-                if let outRaw = outList[outIdx].mData {
-                    memset(outRaw, 0, Int(outList[outIdx].mDataByteSize))
+        // Passive read-only spectrum monitor (`.unmuted` tap-only aggregate, zero output streams):
+        // Never touches output audio — only feeds input samples into the FFT spectrum analyzer.
+        if rtIsPassiveMonitor || outputBufferCount == 0 {
+            guard inputBufferCount > 0 else { return }
+            if rtIsMuted {
+                if rtSpectrumActive || rtPeakLevel > 0 {
+                    decaySpectrumForSilence()
                 }
+                return
             }
-            decaySpectrumForSilence()
+            let inBuf = inList[inputBufferCount - 1]
+            guard let inRaw = inBuf.mData else { return }
+            let inChannels = max(1, Int(inBuf.mNumberChannels))
+            let inSampleCount = Int(inBuf.mDataByteSize) / MemoryLayout<Float>.size
+            let frameCount = inSampleCount / inChannels
+            guard frameCount > 0 else { return }
+
+            let src = inRaw.assumingMemoryBound(to: Float.self)
+            var bufferPeak: Float = 0
+            vDSP_maxmgv(src, 1, &bufferPeak, vDSP_Length(inSampleCount))
+
+            if rtSpectrumActive {
+                feedMonoRingBuffer(src, frameCount: frameCount, channels: inChannels)
+            }
+            updateSpectrumAfterRender(bufferPeak: bufferPeak, spectrumActive: rtSpectrumActive)
             return
         }
 
-        let target = targetGain
-        var current = currentGain
-        let coeff = rampCoefficient
+        guard inputBufferCount > 0 else { return }
+
+        if rtForceSilence || rtIsMuted {
+            var silentFrames: Int = 512
+            for outIdx in 0..<outputBufferCount {
+                if let outRaw = outList[outIdx].mData {
+                    let bytes = Int(outList[outIdx].mDataByteSize)
+                    memset(outRaw, 0, bytes)
+                    if outIdx == 0 {
+                        let ch = max(1, Int(outList[outIdx].mNumberChannels))
+                        silentFrames = max(1, bytes / (ch * MemoryLayout<Float>.size))
+                    }
+                }
+            }
+            // Zero current gain while muted so unmuting always ramps smoothly from silence.
+            rtCurrentGain = 0.0
+            if rtGatePhase != 0 {
+                rtGateSilentSamples &+= Int32(silentFrames)
+                if rtGateSilentSamples >= rtGateSilenceHoldSamples {
+                    rtGatePhase = 0
+                    rtGateProgress = 0.0
+                    rtGateSilentSamples = 0
+                }
+            }
+            if rtSpectrumActive || rtPeakLevel > 0 {
+                decaySpectrumForSilence()
+            }
+            return
+        }
+
+        // Inspect raw tap input peak to drive the 40 ms silent->audible soft-start output gate.
+        var rawInputPeak: Float = 0.0
+        var primaryInFrames: Int = 512
+        let primaryTapInIdx = inputBufferCount - 1
+        if primaryTapInIdx >= 0, let rawPtr = inList[primaryTapInIdx].mData {
+            let ch = max(1, Int(inList[primaryTapInIdx].mNumberChannels))
+            let sampleCount = Int(inList[primaryTapInIdx].mDataByteSize) / MemoryLayout<Float>.size
+            primaryInFrames = max(1, sampleCount / ch)
+            if sampleCount > 0 {
+                vDSP_maxmgv(rawPtr.assumingMemoryBound(to: Float.self), 1, &rawInputPeak, vDSP_Length(sampleCount))
+            }
+        }
+
+        if rtGatePhase == 0 {
+            if rawInputPeak < Self.outputGateSilenceThreshold {
+                for outIdx in 0..<outputBufferCount {
+                    if let outRaw = outList[outIdx].mData {
+                        memset(outRaw, 0, Int(outList[outIdx].mDataByteSize))
+                    }
+                }
+                rtCurrentGain = rtTargetGain
+                if rtSpectrumActive || rtPeakLevel > 0 {
+                    decaySpectrumForSilence()
+                }
+                return
+            }
+            rtGatePhase = 1
+            rtGateProgress = 0.0
+            rtGateSilentSamples = 0
+        } else if rtGatePhase == 2 {
+            if rawInputPeak < Self.outputGateSilenceThreshold {
+                rtGateSilentSamples &+= Int32(primaryInFrames)
+                if rtGateSilentSamples >= rtGateSilenceHoldSamples {
+                    rtGatePhase = 0
+                    rtGateProgress = 0.0
+                    rtGateSilentSamples = 0
+                }
+            } else {
+                rtGateSilentSamples = 0
+            }
+        }
+
+        let gateStartPhase = rtGatePhase
+        let gateStartProgress = rtGateProgress
+        var gateEndProgress = gateStartProgress
+        let target = rtTargetGain
+        let startGain = rtCurrentGain
+        var endGain = startGain
+        let coeff = rtRampCoefficient
+        let spectrumActive = rtSpectrumActive
+        let limiterEnabled = rtSoftLimiterEnabled
         var bufferPeak: Float = 0
         var capturedForFFT = false
+
+        // Non-interleaved stereo output (2 mono output buffers) from a 1-buffer interleaved stereo tap
+        if inputBufferCount == 1 && outputBufferCount == 2,
+           let inRaw = inList[0].mData,
+           let outLeftRaw = outList[0].mData,
+           let outRightRaw = outList[1].mData,
+           inList[0].mNumberChannels == 2,
+           outList[0].mNumberChannels == 1,
+           outList[1].mNumberChannels == 1 {
+            let inFrames = Int(inList[0].mDataByteSize) / (2 * MemoryLayout<Float>.size)
+            let outLeftFrames = Int(outList[0].mDataByteSize) / MemoryLayout<Float>.size
+            let outRightFrames = Int(outList[1].mDataByteSize) / MemoryLayout<Float>.size
+            let frameCount = min(inFrames, min(outLeftFrames, outRightFrames))
+            let src = inRaw.assumingMemoryBound(to: Float.self)
+            let dstL = outLeftRaw.assumingMemoryBound(to: Float.self)
+            let dstR = outRightRaw.assumingMemoryBound(to: Float.self)
+
+            var current = startGain
+            let isGainSteady = abs(target - current) < 1e-5
+            if isGainSteady { current = target }
+
+            for frame in 0..<frameCount {
+                if !isGainSteady {
+                    current += (target - current) * coeff
+                }
+                let l = src[frame * 2] * current
+                let r = src[frame * 2 + 1] * current
+                dstL[frame] = l
+                dstR[frame] = r
+                let m = max(abs(l), abs(r))
+                if m > bufferPeak { bufferPeak = m }
+            }
+            if frameCount < outLeftFrames {
+                memset(dstL.advanced(by: frameCount), 0, (outLeftFrames - frameCount) * MemoryLayout<Float>.size)
+            }
+            if frameCount < outRightFrames {
+                memset(dstR.advanced(by: frameCount), 0, (outRightFrames - frameCount) * MemoryLayout<Float>.size)
+            }
+            // Only engage SoftLimiter when boosting above unity; flat/attenuated stays bit-transparent.
+            if limiterEnabled && (startGain > 1.001 || current > 1.001 || target > 1.001) {
+                DropletSoftLimiter.processBuffer(dstL, sampleCount: frameCount, knownPeak: bufferPeak, onlyAboveCeiling: false)
+                DropletSoftLimiter.processBuffer(dstR, sampleCount: frameCount, knownPeak: bufferPeak, onlyAboveCeiling: false)
+            }
+            if gateStartPhase == 1 && frameCount > 0 {
+                var p = gateStartProgress
+                let rampLen = max(rtGateRampSamples, 1.0)
+                var gatedPeak: Float = 0
+                for frame in 0..<frameCount {
+                    let mul: Float
+                    if p < rampLen {
+                        mul = 0.5 * (1.0 - cos(Float.pi * (p / rampLen)))
+                        p += 1.0
+                    } else {
+                        mul = 1.0
+                    }
+                    let l = dstL[frame] * mul
+                    let r = dstR[frame] * mul
+                    dstL[frame] = l
+                    dstR[frame] = r
+                    let m = max(abs(l), abs(r))
+                    if m > gatedPeak { gatedPeak = m }
+                }
+                bufferPeak = gatedPeak
+                gateEndProgress = p
+                if gateEndProgress >= rtGateRampSamples {
+                    rtGatePhase = 2
+                    rtGateProgress = 0.0
+                    rtGateSilentSamples = 0
+                } else {
+                    rtGateProgress = gateEndProgress
+                }
+            }
+            if spectrumActive && frameCount > 0 {
+                let mask = Self.fftSize - 1
+                var writeIdx = ringWriteIndex
+                for frame in 0..<frameCount {
+                    ringBuffer[writeIdx] = (dstL[frame] + dstR[frame]) * 0.5
+                    writeIdx = (writeIdx + 1) & mask
+                }
+                ringWriteIndex = writeIdx
+                samplesSinceFFT += frameCount
+            }
+            endGain = current
+            if abs(target - endGain) < 1e-5 { endGain = target }
+            rtCurrentGain = endGain
+            updateSpectrumAfterRender(bufferPeak: bufferPeak, spectrumActive: spectrumActive)
+            return
+        }
 
         // Map trailing input stream(s) (the process tap) to output stream(s) — matches FineTune's
         // processMappedBuffers so duplex output devices never misread hardware mic buffers as tap audio.
         for outIdx in 0..<outputBufferCount {
+            var current = startGain
             let outBuf = outList[outIdx]
             guard let outRaw = outBuf.mData else { continue }
             let outByteSize = Int(outBuf.mDataByteSize)
@@ -268,18 +721,59 @@ private final class DropletTapRenderState: @unchecked Sendable {
 
             let src = inRaw.assumingMemoryBound(to: Float.self)
             let dst = outRaw.assumingMemoryBound(to: Float.self)
+            var streamPeak: Float = 0
+            var hasStreamPeak = false
+
+            let isGainSteady = abs(target - current) < 1e-5
+            if isGainSteady {
+                current = target
+            }
 
             if inChannels == outChannels {
                 let sampleCount = frameCount * inChannels
-                for frame in 0..<frameCount {
-                    current += (target - current) * coeff
-                    let base = frame * inChannels
-                    for ch in 0..<inChannels {
-                        let s = src[base + ch] * current
-                        dst[base + ch] = s
-                        let mag = abs(s)
-                        if mag > bufferPeak { bufferPeak = mag }
+                if isGainSteady {
+                    // SIMD fast paths when gain is settled (>99.9% of audio buffers)
+                    if abs(current - 1.0) < 1e-5 {
+                        memcpy(dst, src, sampleCount * MemoryLayout<Float>.size)
+                    } else if current <= 1e-6 {
+                        memset(dst, 0, sampleCount * MemoryLayout<Float>.size)
+                        streamPeak = 0
+                        hasStreamPeak = true
+                    } else {
+                        var gainScalar = current
+                        vDSP_vsmul(src, 1, &gainScalar, dst, 1, vDSP_Length(sampleCount))
                     }
+                    if !hasStreamPeak && (spectrumActive || limiterEnabled) {
+                        vDSP_maxmgv(dst, 1, &streamPeak, vDSP_Length(sampleCount))
+                        hasStreamPeak = true
+                    }
+                } else if inChannels == 2 {
+                    // Unrolled stereo ramping path
+                    for frame in 0..<frameCount {
+                        current += (target - current) * coeff
+                        let base = frame * 2
+                        let s0 = src[base] * current
+                        let s1 = src[base + 1] * current
+                        dst[base] = s0
+                        dst[base + 1] = s1
+                        let m0 = abs(s0)
+                        let m1 = abs(s1)
+                        let m = m0 > m1 ? m0 : m1
+                        if m > streamPeak { streamPeak = m }
+                    }
+                    hasStreamPeak = true
+                } else {
+                    for frame in 0..<frameCount {
+                        current += (target - current) * coeff
+                        let base = frame * inChannels
+                        for ch in 0..<inChannels {
+                            let s = src[base + ch] * current
+                            dst[base + ch] = s
+                            let mag = abs(s)
+                            if mag > streamPeak { streamPeak = mag }
+                        }
+                    }
+                    hasStreamPeak = true
                 }
                 if sampleCount < outSampleCount {
                     memset(dst.advanced(by: sampleCount), 0, (outSampleCount - sampleCount) * MemoryLayout<Float>.size)
@@ -287,14 +781,16 @@ private final class DropletTapRenderState: @unchecked Sendable {
             } else {
                 let copiedChannels = min(inChannels, outChannels)
                 for frame in 0..<frameCount {
-                    current += (target - current) * coeff
+                    if !isGainSteady {
+                        current += (target - current) * coeff
+                    }
                     let inBase = frame * inChannels
                     let outBase = frame * outChannels
                     for ch in 0..<copiedChannels {
                         let s = src[inBase + ch] * current
                         dst[outBase + ch] = s
                         let mag = abs(s)
-                        if mag > bufferPeak { bufferPeak = mag }
+                        if mag > streamPeak { streamPeak = mag }
                     }
                     if copiedChannels < outChannels {
                         for ch in copiedChannels..<outChannels {
@@ -302,35 +798,106 @@ private final class DropletTapRenderState: @unchecked Sendable {
                         }
                     }
                 }
+                hasStreamPeak = true
                 let writtenSamples = frameCount * outChannels
                 if writtenSamples < outSampleCount {
                     memset(dst.advanced(by: writtenSamples), 0, (outSampleCount - writtenSamples) * MemoryLayout<Float>.size)
                 }
             }
 
+            endGain = current
+
             // Real-time stereo biquad EQ on primary stereo interleaved stream
-            if outChannels == 2 && outIdx == 0 {
-                eqProcessor.processInterleavedStereo(dst, frameCount: frameCount)
+            let didRunEQ = (outChannels == 2 && outIdx == 0)
+                ? eqProcessor.processInterleavedStereo(dst, frameCount: frameCount)
+                : false
+
+            // Soft-knee limiter protects against harsh digital clipping ONLY when Boost Mode (>100%)
+            // or non-flat EQ is active; at unity/attenuated flat-EQ, bypass completely so loud masters
+            // and Apple Music Sound Enhancer peaks stay 100% bit-transparent without buffer pumping.
+            if limiterEnabled && (didRunEQ || startGain > 1.001 || current > 1.001 || target > 1.001) {
+                DropletSoftLimiter.processBuffer(
+                    dst,
+                    sampleCount: frameCount * outChannels,
+                    knownPeak: (!didRunEQ && hasStreamPeak) ? streamPeak : nil,
+                    onlyAboveCeiling: false
+                )
             }
 
-            // Soft-knee limiter protects against harsh digital clipping during 100%-200% Boost Mode
-            DropletSoftLimiter.processBuffer(dst, sampleCount: frameCount * outChannels)
+            // Apply 40 ms half-cosine fade-in across the silent->audible edge (hides HAL startup step
+            // discontinuity and any initial EQ impulse transient).
+            if gateStartPhase == 1 {
+                var p = gateStartProgress
+                let rampLen = max(rtGateRampSamples, 1.0)
+                var gatedPeak: Float = 0
+                for frame in 0..<frameCount {
+                    let mul: Float
+                    if p < rampLen {
+                        mul = 0.5 * (1.0 - cos(Float.pi * (p / rampLen)))
+                        p += 1.0
+                    } else {
+                        mul = 1.0
+                    }
+                    let base = frame * outChannels
+                    for ch in 0..<outChannels {
+                        let v = dst[base + ch] * mul
+                        dst[base + ch] = v
+                        let a = abs(v)
+                        if a > gatedPeak { gatedPeak = a }
+                    }
+                }
+                streamPeak = gatedPeak
+                if outIdx == 0 {
+                    gateEndProgress = p
+                }
+            }
+            if streamPeak > bufferPeak { bufferPeak = streamPeak }
 
-            // Feed post-EQ, post-limiter audio into the mono FFT ring buffer
-            if !capturedForFFT {
+            // Only feed mono FFT ring buffer when a Live Waveform UI is actively displaying this tap
+            if spectrumActive && !capturedForFFT {
                 capturedForFFT = true
                 feedMonoRingBuffer(dst, frameCount: frameCount, channels: outChannels)
             }
         }
 
-        currentGain = current
-        peakLevel = peakLevel * 0.65 + min(bufferPeak, 1.0) * 0.35
+        if gateStartPhase == 1 {
+            if gateEndProgress >= rtGateRampSamples {
+                rtGatePhase = 2
+                rtGateProgress = 0.0
+                rtGateSilentSamples = 0
+            } else {
+                rtGateProgress = gateEndProgress
+            }
+        }
 
-        if peakLevel < 0.002 {
-            decaySpectrumForSilence()
-        } else if samplesSinceFFT >= 256 {
-            samplesSinceFFT = 0
-            computeFFTSpectrum()
+        if abs(target - endGain) < 1e-5 {
+            endGain = target
+        }
+        rtCurrentGain = endGain
+        updateSpectrumAfterRender(bufferPeak: bufferPeak, spectrumActive: spectrumActive)
+    }
+
+    @inline(__always)
+    private func updateSpectrumAfterRender(bufferPeak: Float, spectrumActive: Bool) {
+        if spectrumActive {
+            let clampedPeak = min(bufferPeak, 1.0)
+            let nextPeak = rtPeakLevel * 0.65 + clampedPeak * 0.35
+            rtPeakLevel = nextPeak < 0.0005 ? 0 : nextPeak
+
+            if rtPeakLevel < 0.002 {
+                decaySpectrumForSilence()
+            } else if samplesSinceFFT >= 256 {
+                samplesSinceFFT = 0
+                computeFFTSpectrum()
+            }
+        } else if bufferPeak > 0 || rtPeakLevel > 0 {
+            let clampedPeak = min(bufferPeak, 1.0)
+            let nextPeak = rtPeakLevel * 0.65 + clampedPeak * 0.35
+            rtPeakLevel = nextPeak < 0.0005 ? 0 : nextPeak
+            if os_unfair_lock_trylock(&spectrumLock) {
+                publishedPeakLevel = rtPeakLevel
+                os_unfair_lock_unlock(&spectrumLock)
+            }
         }
     }
 
@@ -393,7 +960,13 @@ private final class DropletTapRenderState: @unchecked Sendable {
         var normScale: Float = 1.0 / Float(Self.fftSize * Self.fftSize)
         vDSP_vsmul(magnitudes, 1, &normScale, magnitudes, 1, vDSP_Length(Self.halfN))
 
-        // Map FFT bins into 52 log-spaced visual bars with 2x active intensity sensitivity
+        let noiseAmount = rtLowMidNoiseAmount
+        let minDB: Float = -56.0
+        let invRangeDB: Float = 1.0 / 46.0 // -10 - (-56)
+
+        var anySignal = false
+
+        // Map FFT bins into 52 log-spaced visual bars (10*log10(power) + tiltDB eliminates sqrt)
         for bar in 0..<Self.barCount {
             let start = binStarts[bar]
             let end = binEnds[bar]
@@ -406,20 +979,14 @@ private final class DropletTapRenderState: @unchecked Sendable {
                 if p > maxPower { maxPower = p }
             }
             let blendedPower = maxPower * 0.65 + (sumPower / binCount) * 0.35
-            let amplitude = sqrt(max(blendedPower, 0)) * barWeights[bar]
-
-            // Perceptual log compression + 2x active signal intensity boost (silence stays 0.0)
-            let db = 20.0 * log10(max(amplitude, 1e-7))
-            let minDB: Float = -56.0
-            let maxDB: Float = -10.0
-            let normalized = min(max((db - minDB) / (maxDB - minDB), 0.0), 1.0)
-            // Smooth curve scaled by live global/per-band waveform sensitivity (silence stays 0.0)
+            let db = 10.0 * log10(max(blendedPower, 1e-14)) + barWeightDB[bar]
+            let normalized = min(max((db - minDB) * invRangeDB, 0.0), 1.0)
             let sensitivity = sensitivityMultipliers[bar]
-            var shaped = min(pow(normalized, 1.15) * 1.48 * sensitivity, 1.0)
+            var shaped = normalized > 0 ? min(pow(normalized, 1.15) * 1.48 * sensitivity, 1.0) : 0.0
 
             // Organic per-bar random height/size variation in Low & Low-Mid to break up FFT bin banding
             let zoneWeight = lowMidNoiseWeights[bar]
-            let noiseAmt = lowMidNoiseAmount * zoneWeight
+            let noiseAmt = noiseAmount * zoneWeight
             if noiseAmt > 0.001 && shaped > 0.01 {
                 let targetNoise = nextUnitRandomSigned()
                 let smoothNoise = barNoiseState[bar] * 0.72 + targetNoise * 0.28
@@ -428,6 +995,7 @@ private final class DropletTapRenderState: @unchecked Sendable {
                 shaped = min(shaped * sizeMultiplier, 1.0)
             } else {
                 barNoiseState[bar] *= 0.80
+                if abs(barNoiseState[bar]) < 1e-4 { barNoiseState[bar] = 0 }
             }
 
             let prev = bandLevels[bar]
@@ -437,204 +1005,389 @@ private final class DropletTapRenderState: @unchecked Sendable {
             } else {
                 smoothed = prev * 0.74 + shaped * 0.26   // Organic Apple-style release
             }
-            bandLevels[bar] = smoothed < 0.008 ? 0.0 : smoothed
+            let finalVal: Float = smoothed < 0.008 ? 0.0 : min(smoothed, 1.0)
+            bandLevels[bar] = finalVal
+            if finalVal > 0.01 { anySignal = true }
+        }
+
+        if os_unfair_lock_trylock(&spectrumLock) {
+            publishedPeakLevel = rtPeakLevel
+            publishedHasSignal = anySignal
+            memcpy(publishedBandLevels, bandLevels, Self.barCount * MemoryLayout<Float>.size)
+            os_unfair_lock_unlock(&spectrumLock)
         }
     }
 
     @inline(__always)
     private func decaySpectrumForSilence() {
-        peakLevel *= 0.78
-        if peakLevel < 0.0005 { peakLevel = 0 }
+        rtPeakLevel *= 0.78
+        if rtPeakLevel < 0.0005 { rtPeakLevel = 0 }
+        var anySignal = false
         for i in 0..<Self.barCount {
             let next = bandLevels[i] * 0.72
-            bandLevels[i] = next < 0.008 ? 0.0 : next
+            let val: Float = next < 0.008 ? 0.0 : next
+            bandLevels[i] = val
+            if val > 0.01 { anySignal = true }
+        }
+        if os_unfair_lock_trylock(&spectrumLock) {
+            publishedPeakLevel = rtPeakLevel
+            publishedHasSignal = anySignal
+            memcpy(publishedBandLevels, bandLevels, Self.barCount * MemoryLayout<Float>.size)
+            os_unfair_lock_unlock(&spectrumLock)
         }
     }
 }
 
-// MARK: - MainActor Tap Lifecycle Controller
+// MARK: - Asynchronous Background CoreAudio Tap Lifecycle Box
 
-@MainActor
-final class DropletCoreAudioTap {
+/// Owns the CoreAudio process tap, private aggregate device, and IOProc handles strictly on
+/// `DropletCoreAudioTap.lifecycleQueue` so MainActor never blocks on `coreaudiod` Mach IPC.
+private final class DropletTapHardwareSession: @unchecked Sendable {
     let pid: pid_t
     let processObjectIDs: [AudioObjectID]
-    private(set) var targetDeviceUID: String
+    let renderState: DropletTapRenderState
 
-    private let renderState = DropletTapRenderState(sampleRate: 48_000)
+    private var stateLock = os_unfair_lock_s()
+    private var _generation: UInt64 = 0
+    private var _isActive: Bool = false
+    private var _isActivating: Bool = false
+    private var _targetDeviceUID: String
+    private var _mode: DropletTapMode
+
+    // Exclusively touched on `DropletCoreAudioTap.lifecycleQueue`
     private var tapDescriptionStorage: AnyObject?
     private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
-    private let ioQueue = DispatchQueue(label: "AdvancedAudioControl.TapIO", qos: .userInitiated)
+    private var ioProcClientData: UnsafeMutableRawPointer?
 
-    var gain: Float {
-        get { renderState.targetGain }
-        set { renderState.targetGain = newValue.isFinite ? min(max(newValue, 0.0), 2.0) : 1.0 }
-    }
-
-    var isMuted: Bool {
-        get { renderState.isMuted }
-        set { renderState.isMuted = newValue }
-    }
-
-    var peakLevel: Float { renderState.peakLevel }
-
-    var isActive: Bool {
-        tapID != AudioObjectID(kAudioObjectUnknown)
-            && aggregateDeviceID != AudioDeviceID(kAudioObjectUnknown)
-            && ioProcID != nil
-    }
-
-    /// Returns a lock-free snapshot of the 52 live vDSP FFT spectrum bars for this tapped app.
-    func liveSpectrumSnapshot() -> [Double] {
-        renderState.copySpectrum()
-    }
-
-    init(pid: pid_t, processObjectIDs: [AudioObjectID], targetDeviceUID: String) {
+    init(
+        pid: pid_t,
+        processObjectIDs: [AudioObjectID],
+        targetDeviceUID: String,
+        mode: DropletTapMode,
+        renderState: DropletTapRenderState
+    ) {
         self.pid = pid
         self.processObjectIDs = processObjectIDs
-        self.targetDeviceUID = targetDeviceUID
+        self._targetDeviceUID = targetDeviceUID
+        self._mode = mode
+        self.renderState = renderState
     }
 
-    func updateEQ(_ eq: DropletThreeBandEQ, mode: DropletEQMode = .basic) {
-        renderState.eqProcessor.updateEQ(eq, mode: mode)
+    deinit {
+        // Safety net: ensure CoreAudio handles can never leak even if dropped unexpectedly
+        let agg = aggregateDeviceID
+        let proc = ioProcID
+        let clientData = ioProcClientData
+        let tap = tapID
+        if agg != AudioDeviceID(kAudioObjectUnknown) || tap != AudioObjectID(kAudioObjectUnknown) {
+            Self.destroyHandles(agg: agg, proc: proc, clientData: clientData, tap: tap)
+        }
     }
 
-    func updateWaveformSensitivity(_ config: DropletWaveformSensitivityConfig) {
-        renderState.updateSensitivityMultipliers(
-            config.barMultipliers(count: DropletTapRenderState.barCount),
-            lowMidNoise: Float(config.lowMidNoise)
-        )
+    var isActive: Bool {
+        os_unfair_lock_lock(&stateLock)
+        let v = _isActive
+        os_unfair_lock_unlock(&stateLock)
+        return v
     }
 
-    func activate() throws {
-        guard #available(macOS 14.2, *) else { return }
-        guard tapID == AudioObjectID(kAudioObjectUnknown) else { return }
-        guard !processObjectIDs.isEmpty else { return }
+    var isActiveOrActivating: Bool {
+        os_unfair_lock_lock(&stateLock)
+        let v = _isActive || _isActivating
+        os_unfair_lock_unlock(&stateLock)
+        return v
+    }
 
+    var targetDeviceUID: String {
+        os_unfair_lock_lock(&stateLock)
+        let v = _targetDeviceUID
+        os_unfair_lock_unlock(&stateLock)
+        return v
+    }
+
+    var mode: DropletTapMode {
+        os_unfair_lock_lock(&stateLock)
+        let v = _mode
+        os_unfair_lock_unlock(&stateLock)
+        return v
+    }
+
+    func beginActivation(deviceUID: String, mode: DropletTapMode) -> UInt64 {
+        os_unfair_lock_lock(&stateLock)
+        _generation &+= 1
+        let gen = _generation
+        _targetDeviceUID = deviceUID
+        _mode = mode
+        _isActivating = true
+        os_unfair_lock_unlock(&stateLock)
+        return gen
+    }
+
+    func beginInvalidation() -> UInt64 {
+        os_unfair_lock_lock(&stateLock)
+        _generation &+= 1
+        let gen = _generation
+        _isActive = false
+        _isActivating = false
+        os_unfair_lock_unlock(&stateLock)
+        return gen
+    }
+
+    private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+        os_unfair_lock_lock(&stateLock)
+        let matches = (_generation == gen)
+        os_unfair_lock_unlock(&stateLock)
+        return matches
+    }
+
+    private func finishActivation(gen: UInt64, success: Bool) {
+        os_unfair_lock_lock(&stateLock)
+        if _generation == gen {
+            _isActivating = false
+            _isActive = success
+        }
+        os_unfair_lock_unlock(&stateLock)
+    }
+
+    /// Runs exclusively on `DropletCoreAudioTap.lifecycleQueue`.
+    func performActivateOnQueue(
+        deviceUID: String,
+        mode: DropletTapMode,
+        gen: UInt64,
+        forceSilenceBeforeRebuild: Bool = false
+    ) -> Error? {
+        guard isCurrentGeneration(gen) else { return nil }
+        guard #available(macOS 14.2, *) else {
+            finishActivation(gen: gen, success: false)
+            return nil
+        }
+        guard !processObjectIDs.isEmpty else {
+            finishActivation(gen: gen, success: false)
+            return nil
+        }
+
+        if forceSilenceBeforeRebuild && aggregateDeviceID != AudioDeviceID(kAudioObjectUnknown) {
+            renderState.isForceSilenced = true
+        }
+
+        // Tear down any prior hardware objects before rebuilding
+        performTeardownOnQueue()
+        guard isCurrentGeneration(gen) else { return nil }
+
+        let isPassive = (mode == .passiveMonitor)
         let tapDescription = CATapDescription(stereoMixdownOfProcesses: processObjectIDs)
         tapDescription.uuid = UUID()
-        tapDescription.muteBehavior = .mutedWhenTapped
+        tapDescription.muteBehavior = isPassive ? .unmuted : .mutedWhenTapped
         tapDescription.isPrivate = true
 
         var createdTapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
         let tapStatus = AudioHardwareCreateProcessTap(tapDescription, &createdTapID)
         guard tapStatus == noErr, createdTapID != AudioObjectID(kAudioObjectUnknown) else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(tapStatus))
+            finishActivation(gen: gen, success: false)
+            return NSError(domain: NSOSStatusErrorDomain, code: Int(tapStatus))
         }
         tapDescriptionStorage = tapDescription
         tapID = createdTapID
 
+        guard isCurrentGeneration(gen) else {
+            performTeardownOnQueue()
+            return nil
+        }
+
         let tapUID = (try? readTapUID(tapID: createdTapID)) ?? tapDescription.uuid.uuidString
-        let isBT = isBluetoothDevice(uid: targetDeviceUID)
         let aggUID = "AdvancedAudioControl-\(pid)-\(UUID().uuidString)"
-        let aggregateDescription: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "AdvancedAudioControl-\(pid)",
-            kAudioAggregateDeviceUIDKey: aggUID,
-            kAudioAggregateDeviceMainSubDeviceKey: targetDeviceUID,
-            kAudioAggregateDeviceClockDeviceKey: targetDeviceUID,
-            kAudioAggregateDeviceIsPrivateKey: true,
-            kAudioAggregateDeviceIsStackedKey: true,
-            kAudioAggregateDeviceTapAutoStartKey: true,
-            kAudioAggregateDeviceSubDeviceListKey: [
-                [
-                    kAudioSubDeviceUIDKey: targetDeviceUID,
-                    kAudioSubDeviceDriftCompensationKey: false
-                ]
-            ],
-            kAudioAggregateDeviceTapListKey: [
-                [
-                    kAudioSubTapUIDKey: tapUID,
-                    kAudioSubTapDriftCompensationKey: !isBT
+        let aggregateDescription: [String: Any]
+
+        if isPassive {
+            // Read-only tap-only aggregate (no output sub-device, .unmuted):
+            // Never intercepts, resamples, or modifies the app's native audio playback.
+            aggregateDescription = [
+                kAudioAggregateDeviceNameKey: "AdvancedAudioControl-Monitor-\(pid)",
+                kAudioAggregateDeviceUIDKey: aggUID,
+                kAudioAggregateDeviceIsPrivateKey: true,
+                kAudioAggregateDeviceTapAutoStartKey: true,
+                kAudioAggregateDeviceTapListKey: [
+                    [
+                        kAudioSubTapUIDKey: tapUID,
+                        kAudioSubTapDriftCompensationKey: false
+                    ]
                 ]
             ]
-        ]
+        } else {
+            let tapSampleRate = readTapSampleRate(tapID: createdTapID)
+            let driftComp = shouldEnableSubTapDriftCompensation(
+                targetDeviceUID: deviceUID,
+                tapSampleRate: tapSampleRate
+            )
+            aggregateDescription = [
+                kAudioAggregateDeviceNameKey: "AdvancedAudioControl-\(pid)",
+                kAudioAggregateDeviceUIDKey: aggUID,
+                kAudioAggregateDeviceMainSubDeviceKey: deviceUID,
+                kAudioAggregateDeviceClockDeviceKey: deviceUID,
+                kAudioAggregateDeviceIsPrivateKey: true,
+                kAudioAggregateDeviceIsStackedKey: true,
+                kAudioAggregateDeviceTapAutoStartKey: true,
+                kAudioAggregateDeviceSubDeviceListKey: [
+                    [
+                        kAudioSubDeviceUIDKey: deviceUID,
+                        kAudioSubDeviceDriftCompensationKey: false
+                    ]
+                ],
+                kAudioAggregateDeviceTapListKey: [
+                    [
+                        kAudioSubTapUIDKey: tapUID,
+                        kAudioSubTapDriftCompensationKey: driftComp
+                    ]
+                ]
+            ]
+        }
 
         var createdAggID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
         let aggStatus = AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &createdAggID)
         guard aggStatus == noErr, createdAggID != AudioObjectID(kAudioObjectUnknown) else {
-            AudioHardwareDestroyProcessTap(createdTapID)
-            tapID = AudioObjectID(kAudioObjectUnknown)
-            tapDescriptionStorage = nil
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(aggStatus))
+            performTeardownOnQueue()
+            finishActivation(gen: gen, success: false)
+            return NSError(domain: NSOSStatusErrorDomain, code: Int(aggStatus))
         }
         aggregateDeviceID = createdAggID
 
-        // Wait briefly for CoreAudio HAL to mark the new private aggregate alive before binding IOProc
-        _ = waitUntilDeviceAlive(deviceID: createdAggID, timeout: 0.75)
+        // Wait asynchronously on this background queue via CoreAudio property listener (zero MainActor stall)
+        let alive = waitUntilDeviceAlive(deviceID: createdAggID, timeout: 1.0, gen: gen)
+        guard isCurrentGeneration(gen) else {
+            performTeardownOnQueue()
+            return nil
+        }
+        guard alive else {
+            performTeardownOnQueue()
+            finishActivation(gen: gen, success: false)
+            return NSError(
+                domain: "AdvancedAudioControl.Tap",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Aggregate device did not become alive within timeout"]
+            )
+        }
 
         let sampleRate = readNominalSampleRate(deviceID: createdAggID)
-        renderState.updateSampleRate(sampleRate)
-        renderState.rampCoefficient = Float(1.0 - exp(-1.0 / max(sampleRate * 0.015, 1.0)))
+        if isPassive {
+            // Request a low-latency 512-frame buffer (~10.7 ms @ 48 kHz = ~94 Hz) on tap-only
+            // passive monitors so CoreAudio never defaults to large 2048–4096 frame bursts.
+            requestLowLatencyBufferSize(deviceID: createdAggID, preferredFrames: 512)
+        }
+        renderState.configureForSampleRate(sampleRate, passiveMonitor: isPassive)
 
-        let (status, procID) = DropletTapRenderState.createIOProc(
+        let (status, procID, clientData) = DropletTapRenderState.createDirectIOProc(
             on: createdAggID,
-            queue: ioQueue,
             state: renderState
         )
         guard status == noErr, let procID else {
-            invalidate()
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+            performTeardownOnQueue()
+            finishActivation(gen: gen, success: false)
+            return NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
         ioProcID = procID
+        ioProcClientData = clientData
 
         // Disable unused hardware input streams on duplex outputs so only the trailing tap stream runs
-        disableHardwareInputStreams(aggregateID: createdAggID, procID: procID)
+        if !isPassive {
+            disableHardwareInputStreams(aggregateID: createdAggID, procID: procID)
+        }
+
+        guard isCurrentGeneration(gen) else {
+            performTeardownOnQueue()
+            return nil
+        }
 
         let startStatus = AudioDeviceStart(createdAggID, procID)
         if startStatus != noErr {
-            invalidate()
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(startStatus))
+            performTeardownOnQueue()
+            finishActivation(gen: gen, success: false)
+            return NSError(domain: NSOSStatusErrorDomain, code: Int(startStatus))
         }
+
+        finishActivation(gen: gen, success: true)
+        return nil
     }
 
-    func switchDevice(to newDeviceUID: String) throws {
-        guard newDeviceUID != targetDeviceUID || !isActive else { return }
-        targetDeviceUID = newDeviceUID
-        invalidate()
-        try activate()
-    }
-
-    func invalidate() {
+    /// Runs exclusively on `DropletCoreAudioTap.lifecycleQueue`.
+    func performTeardownOnQueue() {
         let agg = aggregateDeviceID
         let proc = ioProcID
+        let clientData = ioProcClientData
         let tap = tapID
 
         ioProcID = nil
+        ioProcClientData = nil
         aggregateDeviceID = AudioDeviceID(kAudioObjectUnknown)
         tapID = AudioObjectID(kAudioObjectUnknown)
         tapDescriptionStorage = nil
 
+        Self.destroyHandles(agg: agg, proc: proc, clientData: clientData, tap: tap)
+    }
+
+    private static func destroyHandles(
+        agg: AudioDeviceID,
+        proc: AudioDeviceIOProcID?,
+        clientData: UnsafeMutableRawPointer?,
+        tap: AudioObjectID
+    ) {
         if agg != AudioDeviceID(kAudioObjectUnknown) {
             if let proc {
                 AudioDeviceStop(agg, proc)
                 AudioDeviceDestroyIOProcID(agg, proc)
             }
+            DropletTapRenderState.releaseDirectIOProcClientData(clientData)
             AudioHardwareDestroyAggregateDevice(agg)
+        } else {
+            DropletTapRenderState.releaseDirectIOProcClientData(clientData)
         }
         if #available(macOS 14.2, *), tap != AudioObjectID(kAudioObjectUnknown) {
             AudioHardwareDestroyProcessTap(tap)
         }
     }
 
-    // MARK: - CoreAudio Property Helpers
+    // MARK: - Background CoreAudio Property Helpers
 
-    private func waitUntilDeviceAlive(deviceID: AudioDeviceID, timeout: TimeInterval) -> Bool {
-        let deadline = CFAbsoluteTimeGetCurrent() + timeout
+    private func isAlive(_ deviceID: AudioDeviceID) -> Bool {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceIsAlive,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        while CFAbsoluteTimeGetCurrent() < deadline {
-            var alive: UInt32 = 0
-            var size = UInt32(MemoryLayout<UInt32>.size)
-            if AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive) == noErr && alive != 0 {
-                return true
-            }
-            CFRunLoopRunInMode(.defaultMode, 0.008, false)
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive) == noErr && alive != 0
+    }
+
+    private func waitUntilDeviceAlive(deviceID: AudioDeviceID, timeout: TimeInterval, gen: UInt64) -> Bool {
+        if isAlive(deviceID) { return true }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let listenerQueue = DispatchQueue.global(qos: .userInitiated)
+        let block: AudioObjectPropertyListenerBlock = { _, _ in
+            semaphore.signal()
         }
-        return false
+        let added = AudioObjectAddPropertyListenerBlock(deviceID, &address, listenerQueue, block) == noErr
+        defer {
+            if added {
+                AudioObjectRemovePropertyListenerBlock(deviceID, &address, listenerQueue, block)
+            }
+        }
+
+        let deadline = CFAbsoluteTimeGetCurrent() + timeout
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            guard isCurrentGeneration(gen) else { return false }
+            if isAlive(deviceID) { return true }
+            let remaining = max(0.005, min(0.04, deadline - CFAbsoluteTimeGetCurrent()))
+            _ = semaphore.wait(timeout: .now() + remaining)
+        }
+        return isAlive(deviceID)
     }
 
     private func disableHardwareInputStreams(aggregateID: AudioDeviceID, procID: AudioDeviceIOProcID) {
@@ -678,7 +1431,7 @@ final class DropletCoreAudioTap {
         return Int(size) / MemoryLayout<AudioStreamID>.size
     }
 
-    private func isBluetoothDevice(uid: String) -> Bool {
+    private func resolveDeviceID(forUID uid: String) -> AudioDeviceID? {
         var deviceID = AudioDeviceID(kAudioObjectUnknown)
         var cfUID = uid as CFString
         var addr = AudioObjectPropertyAddress(
@@ -686,19 +1439,73 @@ final class DropletCoreAudioTap {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        let status: OSStatus = withUnsafeMutablePointer(to: &cfUID) { uidPtr in
-            withUnsafeMutablePointer(to: &deviceID) { devPtr in
-                var translation = AudioValueTranslation(
-                    mInputData: UnsafeMutableRawPointer(uidPtr),
-                    mInputDataSize: UInt32(MemoryLayout<CFString>.size),
-                    mOutputData: UnsafeMutableRawPointer(devPtr),
-                    mOutputDataSize: UInt32(MemoryLayout<AudioDeviceID>.size)
-                )
-                var size = UInt32(MemoryLayout<AudioValueTranslation>.size)
-                return AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &translation)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafePointer(to: &cfUID) { uidPtr in
+            AudioObjectGetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject),
+                &addr,
+                UInt32(MemoryLayout<CFString>.size),
+                uidPtr,
+                &size,
+                &deviceID
+            )
+        }
+        if status == noErr && deviceID != AudioDeviceID(kAudioObjectUnknown) {
+            return deviceID
+        }
+
+        // Fallback: enumerate system devices in case CoreAudio UID translation lags during reconnect
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var listSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &listSize) == noErr,
+              listSize > 0 else { return nil }
+        let count = Int(listSize) / MemoryLayout<AudioDeviceID>.size
+        var ids = Array(repeating: AudioDeviceID(kAudioObjectUnknown), count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &listSize, &ids) == noErr else {
+            return nil
+        }
+        var uidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        for id in ids where id != AudioDeviceID(kAudioObjectUnknown) {
+            var unmanaged: Unmanaged<CFString>?
+            var uSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            if AudioObjectGetPropertyData(id, &uidAddr, 0, nil, &uSize, &unmanaged) == noErr,
+               let candidate = unmanaged?.takeRetainedValue() as String?,
+               candidate == uid {
+                return id
             }
         }
-        guard status == noErr, deviceID != AudioDeviceID(kAudioObjectUnknown) else {
+        return nil
+    }
+
+    private func readTapSampleRate(tapID: AudioObjectID) -> Double? {
+        guard #available(macOS 14.2, *) else { return nil }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var asbd = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioObjectGetPropertyData(tapID, &addr, 0, nil, &size, &asbd) == noErr,
+              asbd.mSampleRate > 0 else { return nil }
+        return asbd.mSampleRate
+    }
+
+    /// Sub-tap drift compensation MUST be OFF when the tap and output share a clock domain
+    /// (Bluetooth A2DP/SCO or virtual devices — enabling it makes the HAL varispeed resampler
+    /// fight Bluetooth wireless frame jitter, producing audible crackling/crunchy distortion).
+    /// Enable it for wired/USB outputs OR when cross-rate routing (`tapRate != outputRate`) requires SRC.
+    private func shouldEnableSubTapDriftCompensation(targetDeviceUID: String, tapSampleRate: Double?) -> Bool {
+        guard let deviceID = resolveDeviceID(forUID: targetDeviceUID) else {
+            // Default OFF on unresolvable device (matches FineTune 638175d: safer on unknown BT)
             return false
         }
         var transport: UInt32 = 0
@@ -708,8 +1515,24 @@ final class DropletCoreAudioTap {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        guard AudioObjectGetPropertyData(deviceID, &tAddr, 0, nil, &tSize, &transport) == noErr else { return false }
-        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+        let transportKnown = AudioObjectGetPropertyData(deviceID, &tAddr, 0, nil, &tSize, &transport) == noErr
+        let isBTOrVirtual = !transportKnown
+            || transport == kAudioDeviceTransportTypeBluetooth
+            || transport == kAudioDeviceTransportTypeBluetoothLE
+            || transport == kAudioDeviceTransportTypeVirtual
+
+        if isBTOrVirtual {
+            // Only enable if tap & Bluetooth/virtual target run at genuinely different sample rates
+            // (e.g. cross-device routing from 44.1 kHz speakers default to 48 kHz AirPods).
+            if let tapSampleRate {
+                let targetRate = readNominalSampleRate(deviceID: deviceID)
+                if abs(tapSampleRate - targetRate) > 1.0 {
+                    return true
+                }
+            }
+            return false
+        }
+        return true
     }
 
     private func readTapUID(tapID: AudioObjectID) throws -> String {
@@ -738,5 +1561,229 @@ final class DropletCoreAudioTap {
         var size = UInt32(MemoryLayout<Float64>.size)
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &rate)
         return (status == noErr && rate > 0) ? rate : 48_000
+    }
+
+    private func requestLowLatencyBufferSize(deviceID: AudioDeviceID, preferredFrames: UInt32) {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyBufferFrameSize,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var settable: DarwinBoolean = false
+        guard AudioObjectHasProperty(deviceID, &addr),
+              AudioObjectIsPropertySettable(deviceID, &addr, &settable) == noErr,
+              settable.boolValue else { return }
+
+        var target = preferredFrames
+        var rangeAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyBufferFrameSizeRange,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var range = AudioValueRange()
+        var rangeSize = UInt32(MemoryLayout<AudioValueRange>.size)
+        if AudioObjectHasProperty(deviceID, &rangeAddr),
+           AudioObjectGetPropertyData(deviceID, &rangeAddr, 0, nil, &rangeSize, &range) == noErr,
+           range.mMaximum >= range.mMinimum, range.mMinimum > 0 {
+            let clamped = min(max(Double(target), range.mMinimum), range.mMaximum)
+            target = UInt32(clamped.rounded())
+        }
+        _ = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &target)
+    }
+}
+
+// MARK: - MainActor Tap Lifecycle Facade (Non-Blocking)
+
+@MainActor
+final class DropletCoreAudioTap {
+    private nonisolated static let lifecycleQueue = DispatchQueue(
+        label: "AdvancedAudioControl.TapLifecycle",
+        qos: .userInitiated
+    )
+
+    let pid: pid_t
+    let processObjectIDs: [AudioObjectID]
+
+    private let renderState = DropletTapRenderState(sampleRate: 48_000)
+    private let session: DropletTapHardwareSession
+
+    var targetDeviceUID: String { session.targetDeviceUID }
+    var mode: DropletTapMode { session.mode }
+
+    var gain: Float {
+        get { renderState.targetGain }
+        set { renderState.targetGain = newValue }
+    }
+
+    var isMuted: Bool {
+        get { renderState.isMuted }
+        set { renderState.isMuted = newValue }
+    }
+
+    var isSpectrumActive: Bool {
+        get { renderState.isSpectrumActive }
+        set { renderState.isSpectrumActive = newValue }
+    }
+
+    var isSoftLimiterEnabled: Bool {
+        get { renderState.isSoftLimiterEnabled }
+        set { renderState.isSoftLimiterEnabled = newValue }
+    }
+
+    var peakLevel: Float { renderState.peakLevel }
+
+    var isActive: Bool { session.isActive }
+    var isActiveOrActivating: Bool { session.isActiveOrActivating }
+
+    /// Zero-allocation copy of the 52 live vDSP FFT spectrum bars into `buffer`.
+    func copySpectrum(into buffer: inout [Float]) -> Bool {
+        renderState.copySpectrum(into: &buffer)
+    }
+
+    /// Zero-allocation element-wise max of this tap's 52 FFT bars into `buffer`.
+    func accumulateMaxSpectrum(into buffer: inout [Float]) -> Bool {
+        renderState.accumulateMaxSpectrum(into: &buffer)
+    }
+
+    /// Convenience snapshot for infrequent MCP diagnostics.
+    func liveSpectrumSnapshot() -> [Double] {
+        renderState.copySpectrumDoubles()
+    }
+
+    init(
+        pid: pid_t,
+        processObjectIDs: [AudioObjectID],
+        targetDeviceUID: String,
+        mode: DropletTapMode = .activeProcessing
+    ) {
+        self.pid = pid
+        self.processObjectIDs = processObjectIDs
+        self.session = DropletTapHardwareSession(
+            pid: pid,
+            processObjectIDs: processObjectIDs,
+            targetDeviceUID: targetDeviceUID,
+            mode: mode,
+            renderState: renderState
+        )
+    }
+
+    /// Scans CoreAudio for any orphaned `AdvancedAudioControl-*` aggregate devices left behind
+    /// by a prior crash or force-quit and destroys them on the background lifecycle queue.
+    nonisolated static func destroyOrphanedAggregatesAsync() {
+        lifecycleQueue.async {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var size: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+                  size > 0 else { return }
+            let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+            var ids = Array(repeating: AudioDeviceID(kAudioObjectUnknown), count: count)
+            guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
+                return
+            }
+
+            var tAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyTransportType,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var nameAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioObjectPropertyName,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            for devID in ids where devID != AudioDeviceID(kAudioObjectUnknown) {
+                var transport: UInt32 = 0
+                var tSize = UInt32(MemoryLayout<UInt32>.size)
+                guard AudioObjectGetPropertyData(devID, &tAddr, 0, nil, &tSize, &transport) == noErr,
+                      transport == kAudioDeviceTransportTypeAggregate else { continue }
+                var unmanaged: Unmanaged<CFString>?
+                var nSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+                guard AudioObjectGetPropertyData(devID, &nameAddr, 0, nil, &nSize, &unmanaged) == noErr,
+                      let name = unmanaged?.takeRetainedValue() as String?,
+                      name.hasPrefix("AdvancedAudioControl-") else { continue }
+                _ = AudioHardwareDestroyAggregateDevice(devID)
+            }
+        }
+    }
+
+    func updateEQ(_ eq: DropletThreeBandEQ, mode: DropletEQMode = .basic) {
+        renderState.eqProcessor.updateEQ(eq, mode: mode)
+    }
+
+    func updateWaveformSensitivity(_ config: DropletWaveformSensitivityConfig) {
+        renderState.updateSensitivityMultipliers(
+            config.barMultipliers(count: DropletTapRenderState.barCount),
+            lowMidNoise: Float(config.lowMidNoise)
+        )
+    }
+
+    /// Activates the CoreAudio process tap asynchronously on the serial background lifecycle queue
+    /// so Droppy's MainActor never stalls on HAL IPC or aggregate device bring-up.
+    func activateAsync(completion: (@MainActor @Sendable (Error?) -> Void)? = nil) {
+        let uid = session.targetDeviceUID
+        let currentMode = session.mode
+        let gen = session.beginActivation(deviceUID: uid, mode: currentMode)
+        let sessionRef = session
+        Self.lifecycleQueue.async {
+            let error = sessionRef.performActivateOnQueue(deviceUID: uid, mode: currentMode, gen: gen)
+            if let completion {
+                Task { @MainActor in
+                    completion(error)
+                }
+            }
+        }
+    }
+
+    func switchDeviceAsync(
+        to newDeviceUID: String,
+        mode newMode: DropletTapMode? = nil,
+        forceRebuild: Bool = false,
+        completion: (@MainActor @Sendable (Error?) -> Void)? = nil
+    ) {
+        let resolvedMode = newMode ?? session.mode
+        if !forceRebuild,
+           resolvedMode == session.mode,
+           (resolvedMode == .passiveMonitor || newDeviceUID == session.targetDeviceUID),
+           session.isActiveOrActivating {
+            completion?(nil)
+            return
+        }
+        let gen = session.beginActivation(deviceUID: newDeviceUID, mode: resolvedMode)
+        let sessionRef = session
+        Self.lifecycleQueue.async {
+            let error = sessionRef.performActivateOnQueue(
+                deviceUID: newDeviceUID,
+                mode: resolvedMode,
+                gen: gen,
+                forceSilenceBeforeRebuild: forceRebuild
+            )
+            if let completion {
+                Task { @MainActor in
+                    completion(error)
+                }
+            }
+        }
+    }
+
+    func invalidateAsync() {
+        _ = session.beginInvalidation()
+        let sessionRef = session
+        Self.lifecycleQueue.async {
+            sessionRef.performTeardownOnQueue()
+        }
+    }
+
+    /// Synchronous teardown used strictly during `DropletAudioEngine.deactivate()` so no HAL
+    /// callback can outlive droplet deactivation.
+    func invalidateSync() {
+        _ = session.beginInvalidation()
+        let sessionRef = session
+        Self.lifecycleQueue.sync {
+            sessionRef.performTeardownOnQueue()
+        }
     }
 }

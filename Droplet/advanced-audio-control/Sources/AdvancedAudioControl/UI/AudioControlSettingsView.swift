@@ -17,13 +17,20 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Settings Icon Loader (Apple Icon Composer Exports)
+// MARK: - Settings Icon Loader (Apple Icon Composer Exports, Memoized)
 
+@MainActor
 enum DropletSettingsIconLoader {
+    private static var cache: [String: NSImage] = [:]
+
     static func image(named name: String) -> NSImage? {
+        if let cached = cache[name] {
+            return cached
+        }
         let bundle = Bundle(for: AdvancedAudioControlDroplet.self)
         if let url = bundle.url(forResource: name, withExtension: "png", subdirectory: "Assets/SettingsIcons"),
            let img = NSImage(contentsOf: url) {
+            cache[name] = img
             return img
         }
         // Development / harness fallback when running outside the packaged .droplet bundle
@@ -35,6 +42,7 @@ enum DropletSettingsIconLoader {
             .appendingPathComponent("Assets/SettingsIcons/\(name).png")
         if FileManager.default.fileExists(atPath: sourceURL.path),
            let img = NSImage(contentsOf: sourceURL) {
+            cache[name] = img
             return img
         }
         return nil
@@ -44,7 +52,7 @@ enum DropletSettingsIconLoader {
 // MARK: - Main Settings Pane (Droppy Settings → Advanced Audio Control)
 
 struct AudioControlSettingsPane: View {
-    @ObservedObject var engine: DropletAudioEngine
+    @Bindable var engine: DropletAudioEngine
     let onOpenShortcuts: () -> Void
     let onOpenMixer: () -> Void
 
@@ -155,7 +163,7 @@ enum AudioControlSettingsPageID {
 // MARK: - Sub-Page 1: Preferred Devices (Settings Only)
 
 struct PreferredDevicesSettingsPage: View {
-    @ObservedObject var engine: DropletAudioEngine
+    @Bindable var engine: DropletAudioEngine
 
     @State private var draggingOutputUID: String?
     @State private var draggingInputUID: String?
@@ -440,7 +448,7 @@ private struct PriorityListDropDelegate: DropDelegate {
 // MARK: - Sub-Page 2: Output Per App
 
 struct OutputPerAppSettingsPage: View {
-    @ObservedObject var engine: DropletAudioEngine
+    let engine: DropletAudioEngine
 
     private var globalMasterSelection: Binding<String> {
         Binding(
@@ -491,6 +499,16 @@ struct OutputPerAppSettingsPage: View {
                         Text("Play audio in any app to route its output independently.")
                             .foregroundStyle(.secondary)
                     } else {
+                        let outputOptions: [SettingsPickerOption<String>] = [
+                            SettingsPickerOption(
+                                id: "__global__",
+                                title: "Global Master",
+                                icon: "globe"
+                            )
+                        ] + engine.outputDevices.map {
+                            SettingsPickerOption(id: $0.uid, title: $0.name, icon: $0.symbolName)
+                        }
+
                         ForEach(engine.apps) { app in
                             let selection = Binding<String>(
                                 get: { app.routedDeviceUID ?? "__global__" },
@@ -498,21 +516,12 @@ struct OutputPerAppSettingsPage: View {
                                     engine.setAppRoute(pid: app.id, deviceUID: next == "__global__" ? nil : next)
                                 }
                             )
-                            let options: [SettingsPickerOption<String>] = [
-                                SettingsPickerOption(
-                                    id: "__global__",
-                                    title: "Global Master",
-                                    icon: "globe"
-                                )
-                            ] + engine.outputDevices.map {
-                                SettingsPickerOption(id: $0.uid, title: $0.name, icon: $0.symbolName)
-                            }
 
                             DropletControlRow(title: app.name) {
                                 DropletLiquidMenuPicker(
                                     "\(app.name) output",
                                     selection: selection,
-                                    options: options
+                                    options: outputOptions
                                 )
                             }
                         }
@@ -540,11 +549,24 @@ struct OutputPerAppSettingsPage: View {
                         Text("Assign a microphone to any running app below — macOS switches automatically when that app records.")
                             .foregroundStyle(.secondary)
                     } else {
+                        let baseInputOptions: [SettingsPickerOption<String>] = [
+                            SettingsPickerOption(
+                                id: "__default__",
+                                title: "Follow Default Mic",
+                                icon: "globe"
+                            )
+                        ] + engine.inputDevices.map {
+                            SettingsPickerOption(id: $0.uid, title: $0.name, icon: "mic.fill")
+                        }
+                        let connectedInputUIDs = Set(engine.inputDevices.map(\.uid))
+
                         ForEach(engine.inputApps) { app in
                             inputAppSettingsRow(
                                 persistenceID: app.persistenceID,
                                 name: app.isCapturingInput ? "\(app.name) (Live)" : app.name,
-                                assignedUID: app.assignedInputUID
+                                assignedUID: app.assignedInputUID,
+                                baseOptions: baseInputOptions,
+                                connectedInputUIDs: connectedInputUIDs
                             )
                         }
 
@@ -552,7 +574,9 @@ struct OutputPerAppSettingsPage: View {
                             inputAppSettingsRow(
                                 persistenceID: rule.persistenceID,
                                 name: rule.name,
-                                assignedUID: rule.assignedUID
+                                assignedUID: rule.assignedUID,
+                                baseOptions: baseInputOptions,
+                                connectedInputUIDs: connectedInputUIDs
                             )
                         }
                     }
@@ -590,7 +614,9 @@ struct OutputPerAppSettingsPage: View {
     private func inputAppSettingsRow(
         persistenceID: String,
         name: String,
-        assignedUID: String?
+        assignedUID: String?,
+        baseOptions: [SettingsPickerOption<String>],
+        connectedInputUIDs: Set<String>
     ) -> some View {
         let selection = Binding<String>(
             get: { assignedUID ?? "__default__" },
@@ -603,17 +629,8 @@ struct OutputPerAppSettingsPage: View {
             }
         )
 
-        var options: [SettingsPickerOption<String>] = [
-            SettingsPickerOption(
-                id: "__default__",
-                title: "Follow Default Mic",
-                icon: "globe"
-            )
-        ] + engine.inputDevices.map {
-            SettingsPickerOption(id: $0.uid, title: $0.name, icon: "mic.fill")
-        }
-
-        if let assignedUID, !engine.inputDevices.contains(where: { $0.uid == assignedUID }) {
+        var options = baseOptions
+        if let assignedUID, !connectedInputUIDs.contains(assignedUID) {
             let offlineName = engine.knownInputNames[assignedUID] ?? assignedUID
             options.append(
                 SettingsPickerOption(
@@ -688,7 +705,7 @@ private struct AddInputAppButton: View {
 // MARK: - Sub-Page 3: Equalizer & Boost
 
 struct EqualizerBoostSettingsPage: View {
-    @ObservedObject var engine: DropletAudioEngine
+    @Bindable var engine: DropletAudioEngine
     @State private var didCopyWaveformSettings = false
     @State private var pasteFeedback: WaveformPasteFeedback? = nil
 
@@ -1143,12 +1160,10 @@ private struct LiveWaveformSettingsPreviewCard: View {
     let mode: DropletEQMode
     let selectedApp: DropletAudioApp?
 
+    @Environment(\.dropletWidgetIsVisible) private var isVisible
+
     private static let cardCharcoal = Color(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0)
-    private static let eqOrange  = Color(red: 253.0 / 255.0, green: 179.0 / 255.0, blue:  76.0 / 255.0)
-    private static let eqYellow  = Color(red: 234.0 / 255.0, green: 255.0 / 255.0, blue: 100.0 / 255.0)
     private static let eqMint    = Color(red:  39.0 / 255.0, green: 249.0 / 255.0, blue: 153.0 / 255.0)
-    private static let eqCyan    = Color(red: 106.0 / 255.0, green: 249.0 / 255.0, blue: 255.0 / 255.0)
-    private static let eqBlueLow = Color(red:   0.0 / 255.0, green: 178.0 / 255.0, blue: 255.0 / 255.0)
 
     private static let midZoneGradient = Gradient(stops: [
         .init(color: .white.opacity(0.00), location: 0.00),
@@ -1166,18 +1181,6 @@ private struct LiveWaveformSettingsPreviewCard: View {
         .init(color: .white.opacity(0.00), location: 1.00)
     ])
 
-    private static let waveformGradient = Gradient(stops: [
-        .init(color: eqOrange,  location: 0.000),
-        .init(color: eqYellow,  location: 0.125),
-        .init(color: eqMint,    location: 0.250),
-        .init(color: eqCyan,    location: 0.375),
-        .init(color: eqBlueLow, location: 0.500),
-        .init(color: eqCyan,    location: 0.625),
-        .init(color: eqMint,    location: 0.750),
-        .init(color: eqYellow,  location: 0.875),
-        .init(color: eqOrange,  location: 1.000)
-    ])
-
     var body: some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
@@ -1188,12 +1191,16 @@ private struct LiveWaveformSettingsPreviewCard: View {
                         }
                         .allowsHitTesting(false)
 
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { _ in
-                            let spectrum = engine.liveSpectrumValues(for: app.id, isPreview: false)
-                            Canvas { ctx, size in
-                                drawWaveform(in: &ctx, size: size, spectrum: spectrum)
+                        DropletLiveWaveformLayerView(
+                            engine: engine,
+                            target: .app(app.id),
+                            isPreview: false,
+                            isWidgetVisible: isVisible,
+                            layoutStyle: .settingsPreview(horizontalInset: 14),
+                            onWindowVisibilityChanged: { visible in
+                                engine.setSettingsPreviewVisible(visible)
                             }
-                        }
+                        )
                         .allowsHitTesting(false)
                     }
                     .frame(height: 122)
@@ -1341,63 +1348,12 @@ private struct LiveWaveformSettingsPreviewCard: View {
             style: Self.dashStyle
         )
     }
-
-    private func drawWaveform(in ctx: inout GraphicsContext, size: CGSize, spectrum: [Double]) {
-        let w = size.width
-        let h = size.height
-        let midY = h * 0.5
-        let inset: CGFloat = 14
-        let plotWidth = max(w - inset * 2, 1)
-
-        let barCount = DropletThreeBandEQ.spectrumBarCount
-        let targetBarWidth: CGFloat = 2.8
-        let targetGap: CGFloat = 1.9
-        let targetSpan = targetBarWidth * CGFloat(barCount) + targetGap * CGFloat(barCount - 1)
-        let scale = plotWidth < targetSpan ? (plotWidth / targetSpan) : 1.0
-        let barWidth = targetBarWidth * scale
-        let gap = targetGap * scale
-        let totalBarsWidth = barWidth * CGFloat(barCount) + gap * CGFloat(barCount - 1)
-        let startX = (w - totalBarsWidth) * 0.5
-        let maxBarSpan = max(h - 10, 1)
-        let gradTopY = midY - maxBarSpan * 0.5
-        let gradBottomY = midY + maxBarSpan * 0.5
-        let barCorner = barWidth * 0.5
-        let stepX = barWidth + gap
-
-        var barsPath = Path()
-        let specCount = spectrum.count
-        var hasAnyBar = false
-        for i in 0..<barCount {
-            let energy = i < specCount ? spectrum[i] : 0.0
-            guard energy > 0.014 else { continue }
-            hasAnyBar = true
-            let clamped = min(max(energy, 0.0), 1.0)
-            let barHeight = max(barWidth * 1.4, CGFloat(clamped) * maxBarSpan)
-            let rect = CGRect(
-                x: startX + CGFloat(i) * stepX,
-                y: midY - barHeight * 0.5,
-                width: barWidth,
-                height: barHeight
-            )
-            barsPath.addRoundedRect(in: rect, cornerSize: CGSize(width: barCorner, height: barCorner))
-        }
-        if hasAnyBar {
-            ctx.fill(
-                barsPath,
-                with: .linearGradient(
-                    Self.waveformGradient,
-                    startPoint: CGPoint(x: 0, y: gradTopY),
-                    endPoint: CGPoint(x: 0, y: gradBottomY)
-                )
-            )
-        }
-    }
 }
 
 // MARK: - Sub-Page 4: Live Activity (Custom Dual-Style Setting)
 
 struct LiveActivitySettingsPage: View {
-    @ObservedObject var engine: DropletAudioEngine
+    @Bindable var engine: DropletAudioEngine
 
     var body: some View {
         DropletSettingsPage {
