@@ -253,7 +253,30 @@ public final class DropletAudioEngine: ObservableObject {
         }
     }
 
-    // Master 3-Band EQ applied globally across all active audio apps
+    // Equalizer mode (Basic 3-band vs Advanced 10-band) & appearance (Live waveform vs Native Liquid Glass Sliders)
+    @Published public var equalizerMode: DropletEQMode = .basic {
+        didSet {
+            guard oldValue != equalizerMode else { return }
+            syncAllTapEQs()
+            persistPreferences()
+        }
+    }
+    @Published public var equalizerAppearance: DropletEQAppearance = .liveWaveform {
+        didSet {
+            guard oldValue != equalizerAppearance else { return }
+            if equalizerAppearance == .liveWaveform, let target = selectedEQTarget {
+                ensureSpectrumTaps(for: target)
+            }
+            persistPreferences()
+        }
+    }
+
+    public var isAdvancedEqualizer: Bool {
+        get { equalizerMode == .advanced }
+        set { equalizerMode = newValue ? .advanced : .basic }
+    }
+
+    // Master EQ applied globally across all active audio apps
     @Published public var masterEQ: DropletThreeBandEQ = .flat
 
     // UI Mode State (Notch & Command Center)
@@ -277,7 +300,7 @@ public final class DropletAudioEngine: ObservableObject {
     }
     @Published public var selectedEQTarget: EQTarget? = nil {
         didSet {
-            if let target = selectedEQTarget {
+            if let target = selectedEQTarget, equalizerAppearance == .liveWaveform {
                 ensureSpectrumTaps(for: target)
             }
         }
@@ -488,6 +511,8 @@ public final class DropletAudioEngine: ObservableObject {
         static let liveActivityPersistentMute = "liveActivity.persistentMute"
         static let sliderBarAnimationSpeed = "ui.sliderBarAnimationSpeed"
         static let waveformSensitivity = "eq.waveformSensitivity"
+        static let equalizerMode = "eq.mode"
+        static let equalizerAppearance = "eq.appearance"
     }
 
     public init() {}
@@ -1044,33 +1069,43 @@ public final class DropletAudioEngine: ObservableObject {
         return tap.liveSpectrumSnapshot()
     }
 
-    /// Effective 3-band EQ applied to `app` (Master EQ summed with per-app EQ).
+    /// Effective EQ applied to `app` (Master EQ summed with per-app EQ in the active mode).
     private func effectiveEQ(for app: DropletAudioApp, masterOverride: DropletThreeBandEQ? = nil) -> DropletThreeBandEQ {
-        (masterOverride ?? masterEQ).combined(with: app.eq)
+        (masterOverride ?? masterEQ).combined(with: app.eq, mode: equalizerMode)
+    }
+
+    private func needsLiveSpectrum(for pid: pid_t) -> Bool {
+        if previewSpectrumAppID == pid { return true }
+        guard equalizerAppearance == .liveWaveform else { return false }
+        return selectedEQTarget == .master || selectedEQAppID == pid
+    }
+
+    private func syncAllTapEQs() {
+        for app in apps {
+            let tap = ensureTapIfNeeded(for: app, forceForSpectrum: needsLiveSpectrum(for: app.id))
+            tap?.updateEQ(effectiveEQ(for: app), mode: equalizerMode)
+        }
     }
 
     /// Real-time audio-only Master EQ update during active drag across ALL audio apps (zero `@Published` churn).
     public func previewMasterEQ(_ eq: DropletThreeBandEQ) {
+        let mode = equalizerMode
         for app in apps {
-            let tap = ensureTapIfNeeded(for: app, forceForSpectrum: true)
-            tap?.updateEQ(effectiveEQ(for: app, masterOverride: eq))
+            let tap = ensureTapIfNeeded(for: app, forceForSpectrum: needsLiveSpectrum(for: app.id) || !eq.isFlat(for: mode))
+            tap?.updateEQ(effectiveEQ(for: app, masterOverride: eq), mode: mode)
         }
     }
 
     /// Commits Master EQ and applies it globally across all active audio apps immediately.
     public func setMasterEQ(_ eq: DropletThreeBandEQ) {
-        let prev = masterEQ
-        if prev.isEnabled == eq.isEnabled,
-           abs(prev.lowDB - eq.lowDB) < 0.05,
-           abs(prev.midDB - eq.midDB) < 0.05,
-           abs(prev.highDB - eq.highDB) < 0.05 {
+        let mode = equalizerMode
+        if masterEQ.isApproximatelyEqual(to: eq, for: mode) && masterEQ.isFlat == eq.isFlat {
             return
         }
         masterEQ = eq
-        let keepSpectrum = (selectedEQTarget == .master)
         for app in apps {
-            let tap = ensureTapIfNeeded(for: app, forceForSpectrum: keepSpectrum || selectedEQAppID == app.id || previewSpectrumAppID == app.id)
-            tap?.updateEQ(effectiveEQ(for: app))
+            let tap = ensureTapIfNeeded(for: app, forceForSpectrum: needsLiveSpectrum(for: app.id))
+            tap?.updateEQ(effectiveEQ(for: app), mode: mode)
         }
         persistPreferences()
     }
@@ -1098,10 +1133,11 @@ public final class DropletAudioEngine: ObservableObject {
     /// Real-time audio-only per-app EQ update during active EQ handle drag (zero `@Published` tree redraws).
     public func previewAppEQ(pid: pid_t, eq: DropletThreeBandEQ) {
         guard let app = apps.first(where: { $0.id == pid }) else { return }
+        let mode = equalizerMode
         var transient = app
         transient.eq = eq
-        let tap = ensureTapIfNeeded(for: transient, forceForSpectrum: true)
-        tap?.updateEQ(effectiveEQ(for: transient))
+        let tap = ensureTapIfNeeded(for: transient, forceForSpectrum: needsLiveSpectrum(for: pid) || !eq.isFlat(for: mode))
+        tap?.updateEQ(effectiveEQ(for: transient), mode: mode)
     }
 
     public func setAppVolume(pid: pid_t, gain: Double) {
@@ -1453,18 +1489,15 @@ public final class DropletAudioEngine: ObservableObject {
 
     public func setAppEQ(pid: pid_t, eq: DropletThreeBandEQ) {
         guard let idx = apps.firstIndex(where: { $0.id == pid }) else { return }
-        let prev = apps[idx].eq
-        if prev.isEnabled == eq.isEnabled,
-           abs(prev.lowDB - eq.lowDB) < 0.05,
-           abs(prev.midDB - eq.midDB) < 0.05,
-           abs(prev.highDB - eq.highDB) < 0.05 {
+        let mode = equalizerMode
+        if apps[idx].eq.isApproximatelyEqual(to: eq, for: mode) && apps[idx].eq.isFlat == eq.isFlat {
             return
         }
         apps[idx].eq = eq
         savedAppEQ[apps[idx].persistenceID] = eq
 
-        let tap = ensureTapIfNeeded(for: apps[idx], forceForSpectrum: true)
-        tap?.updateEQ(effectiveEQ(for: apps[idx]))
+        let tap = ensureTapIfNeeded(for: apps[idx], forceForSpectrum: needsLiveSpectrum(for: pid))
+        tap?.updateEQ(effectiveEQ(for: apps[idx]), mode: mode)
         persistPreferences()
     }
 
@@ -1475,11 +1508,12 @@ public final class DropletAudioEngine: ObservableObject {
     public func applyDefaultPresetToAllApps(_ preset: EQPreset) {
         defaultEQPreset = preset
         let eq = preset.eq
+        let mode = equalizerMode
         for i in apps.indices {
             apps[i].eq = eq
             savedAppEQ[apps[i].persistenceID] = eq
-            let tap = ensureTapIfNeeded(for: apps[i])
-            tap?.updateEQ(effectiveEQ(for: apps[i]))
+            let tap = ensureTapIfNeeded(for: apps[i], forceForSpectrum: needsLiveSpectrum(for: apps[i].id))
+            tap?.updateEQ(effectiveEQ(for: apps[i]), mode: mode)
         }
         persistPreferences()
     }
@@ -1863,8 +1897,8 @@ public final class DropletAudioEngine: ObservableObject {
             || app.isMuted
             || isGlobalMuted
             || app.routedDeviceUID != nil
-            || (masterEQ.isEnabled && !masterEQ.isFlat)
-            || (app.eq.isEnabled && !app.eq.isFlat)
+            || (masterEQ.isEnabled && !masterEQ.isFlat(for: equalizerMode))
+            || (app.eq.isEnabled && !app.eq.isFlat(for: equalizerMode))
             || (deviceBoostMultipliers[targetUID] ?? 1.0) > 1.005
     }
 
@@ -1890,7 +1924,7 @@ public final class DropletAudioEngine: ObservableObject {
         )
         tap.gain = Float(effectiveGain(for: app))
         tap.isMuted = isGlobalMuted || app.isMuted
-        tap.updateEQ(effectiveEQ(for: app))
+        tap.updateEQ(effectiveEQ(for: app), mode: equalizerMode)
         tap.updateWaveformSensitivity(waveformSensitivity)
 
         do {
@@ -1908,7 +1942,7 @@ public final class DropletAudioEngine: ObservableObject {
 
     private func rerouteTap(for app: DropletAudioApp, to targetUID: String) {
         guard let tap = taps[app.id] else { return }
-        let forceSpectrum = (selectedEQTarget == .master || selectedEQAppID == app.id || previewSpectrumAppID == app.id)
+        let forceSpectrum = needsLiveSpectrum(for: app.id)
         if !needsTapProcessing(for: app, targetUID: targetUID, forceForSpectrum: forceSpectrum) {
             tap.invalidate()
             taps.removeValue(forKey: app.id)
@@ -1918,7 +1952,7 @@ public final class DropletAudioEngine: ObservableObject {
             try tap.switchDevice(to: targetUID)
             tap.gain = Float(effectiveGain(for: app))
             tap.isMuted = isGlobalMuted || app.isMuted
-            tap.updateEQ(effectiveEQ(for: app))
+            tap.updateEQ(effectiveEQ(for: app), mode: equalizerMode)
             lastTapError = nil
             host?.log.info("Rerouted tap for \(app.name) -> \(targetUID)")
         } catch {
@@ -2346,9 +2380,9 @@ public final class DropletAudioEngine: ObservableObject {
                     rerouteTap(for: app, to: expectedTargetUID)
                 }
             }
-            let forceSpectrum = (selectedEQTarget == .master || selectedEQAppID == pid || previewSpectrumAppID == pid)
+            let forceSpectrum = needsLiveSpectrum(for: pid)
             if let activeTap = ensureTapIfNeeded(for: app, forceForSpectrum: forceSpectrum) {
-                activeTap.updateEQ(effectiveEQ(for: app))
+                activeTap.updateEQ(effectiveEQ(for: app), mode: equalizerMode)
             }
         }
 
@@ -3017,6 +3051,8 @@ public final class DropletAudioEngine: ObservableObject {
         liveActivityStyle = prefs.value(forKey: PrefKey.liveActivityStyle, default: .compact)
         showPersistentMuteBesideNotch = prefs.value(forKey: PrefKey.liveActivityPersistentMute, default: true)
         sliderBarAnimationSpeed = prefs.value(forKey: PrefKey.sliderBarAnimationSpeed, default: .human)
+        equalizerMode = prefs.value(forKey: PrefKey.equalizerMode, default: .basic)
+        equalizerAppearance = prefs.value(forKey: PrefKey.equalizerAppearance, default: .liveWaveform)
         let loadedSensitivity = prefs.value(
             forKey: PrefKey.waveformSensitivity,
             default: DropletWaveformSensitivityConfig.default
@@ -3070,6 +3106,8 @@ public final class DropletAudioEngine: ObservableObject {
         prefs.setValue(showPersistentMuteBesideNotch, forKey: PrefKey.liveActivityPersistentMute)
         prefs.setValue(sliderBarAnimationSpeed, forKey: PrefKey.sliderBarAnimationSpeed)
         prefs.setValue(waveformSensitivity, forKey: PrefKey.waveformSensitivity)
+        prefs.setValue(equalizerMode, forKey: PrefKey.equalizerMode)
+        prefs.setValue(equalizerAppearance, forKey: PrefKey.equalizerAppearance)
     }
 
     private func presentAudioMuteHUD(muted: Bool, forcePresent: Bool = false) {

@@ -113,6 +113,8 @@ final class DropletBiquadEQProcessor: @unchecked Sendable {
     private var _sampleRate: Double
     private var _isEnabled: Bool = false
     private var _currentEQ: DropletThreeBandEQ = .flat
+    private var _currentMode: DropletEQMode = .basic
+    private var _currentGains: [Float] = Array(repeating: 0, count: DropletThreeBandEQ.bandCount)
     private var hasInitializedSetup: Bool = false
 
     init(sampleRate: Double) {
@@ -154,23 +156,29 @@ final class DropletBiquadEQProcessor: @unchecked Sendable {
         rightOut.deallocate()
     }
 
-    func updateEQ(_ eq: DropletThreeBandEQ, force: Bool = false) {
+    func updateEQ(_ eq: DropletThreeBandEQ, mode: DropletEQMode = .basic, force: Bool = false) {
+        let gains = eq.effectiveTenBandGainsDB(for: mode)
+        let hasNonZeroGain = gains.contains { abs($0) > 0.05 }
+        let nextEnabled = eq.isEnabled && hasNonZeroGain
+
         if hasInitializedSetup && !force,
-           eq.isEnabled == _currentEQ.isEnabled,
-           abs(eq.lowDB - _currentEQ.lowDB) < 0.05,
-           abs(eq.midDB - _currentEQ.midDB) < 0.05,
-           abs(eq.highDB - _currentEQ.highDB) < 0.05 {
+           nextEnabled == _isEnabled,
+           mode == _currentMode,
+           gains.count == _currentGains.count,
+           zip(gains, _currentGains).allSatisfy({ abs($0 - $1) < 0.05 }) {
             return
         }
         hasInitializedSetup = true
         _currentEQ = eq
-        _isEnabled = eq.isEnabled && (abs(eq.lowDB) > 0.05 || abs(eq.midDB) > 0.05 || abs(eq.highDB) > 0.05)
+        _currentMode = mode
+        _currentGains = gains
+        _isEnabled = nextEnabled
 
         // Skip expensive setup rebuild if bypassed/flat after initial setup
         guard _isEnabled || activeSetup == nil else { return }
 
         let coeffs = DropletBiquadMath.coefficientsForTenBands(
-            gains: eq.tenBandGainsDB,
+            gains: gains,
             sampleRate: _sampleRate
         )
         guard let setup = coeffs.withUnsafeBufferPointer({ ptr in
@@ -194,7 +202,7 @@ final class DropletBiquadEQProcessor: @unchecked Sendable {
         let delayLen = (maxSections * 2) + 2
         delayLeft.update(repeating: 0, count: delayLen)
         delayRight.update(repeating: 0, count: delayLen)
-        updateEQ(_currentEQ, force: true)
+        updateEQ(_currentEQ, mode: _currentMode, force: true)
     }
 
     /// Processes interleaved stereo Float32 audio in-place on the HAL I/O thread.

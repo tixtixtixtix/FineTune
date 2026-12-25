@@ -201,7 +201,37 @@ public enum DropletBoostScaler: Sendable {
     }
 }
 
-// MARK: - 3-Band EQ Model (LOW / MID / HIGH)
+// MARK: - Equalizer Mode & Appearance Settings
+
+public enum DropletEQMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case basic = "basic"
+    case advanced = "advanced"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .basic: return "Basic"
+        case .advanced: return "Advanced"
+        }
+    }
+}
+
+public enum DropletEQAppearance: String, CaseIterable, Identifiable, Codable, Sendable {
+    case liveWaveform = "liveWaveform"
+    case slider = "slider"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .liveWaveform: return "Live waveform"
+        case .slider: return "Slider"
+        }
+    }
+}
+
+// MARK: - Equalizer Model (Basic 3-Band LOW / MID / HIGH + Advanced 10-Band ISO)
 
 public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
     public static let minDB: Double = -12.0
@@ -210,17 +240,33 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
     public static let isoFrequencies: [Double] = [
         31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000
     ]
+    public static let isoFrequencyLabels: [String] = [
+        "32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"
+    ]
 
     public var lowDB: Double
     public var midDB: Double
     public var highDB: Double
+    public var bandsDB: [Double]
     public var isEnabled: Bool
 
     public static let flat = DropletThreeBandEQ(lowDB: 0, midDB: 0, highDB: 0, isEnabled: true)
     public static let spectrumBarCount: Int = 52
 
     public var isFlat: Bool {
-        abs(lowDB) < 0.05 && abs(midDB) < 0.05 && abs(highDB) < 0.05
+        abs(lowDB) < 0.05
+            && abs(midDB) < 0.05
+            && abs(highDB) < 0.05
+            && bandsDB.allSatisfy { abs($0) < 0.05 }
+    }
+
+    public func isFlat(for mode: DropletEQMode) -> Bool {
+        switch mode {
+        case .basic:
+            return abs(lowDB) < 0.05 && abs(midDB) < 0.05 && abs(highDB) < 0.05
+        case .advanced:
+            return bandsDB.allSatisfy { abs($0) < 0.05 }
+        }
     }
 
     public static let idleSpectrum: [Double] = Array(repeating: 0.0, count: spectrumBarCount)
@@ -234,11 +280,68 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         0.18, 0.14
     ]
 
-    public init(lowDB: Double = 0, midDB: Double = 0, highDB: Double = 0, isEnabled: Bool = true) {
-        self.lowDB = Self.clamp(lowDB)
-        self.midDB = Self.clamp(midDB)
-        self.highDB = Self.clamp(highDB)
+    public init(
+        lowDB: Double = 0,
+        midDB: Double = 0,
+        highDB: Double = 0,
+        bandsDB: [Double]? = nil,
+        isEnabled: Bool = true
+    ) {
+        let clampedLow = Self.clamp(lowDB)
+        let clampedMid = Self.clamp(midDB)
+        let clampedHigh = Self.clamp(highDB)
+        self.lowDB = clampedLow
+        self.midDB = clampedMid
+        self.highDB = clampedHigh
+        if let bandsDB {
+            self.bandsDB = Self.normalizedTenBands(bandsDB)
+        } else {
+            self.bandsDB = Self.projectedTenBands(low: clampedLow, mid: clampedMid, high: clampedHigh)
+        }
         self.isEnabled = isEnabled
+    }
+
+    public init(bandsDB: [Double], isEnabled: Bool = true) {
+        let normalized = Self.normalizedTenBands(bandsDB)
+        let summary = Self.summaryThreeBands(from: normalized)
+        self.lowDB = summary.low
+        self.midDB = summary.mid
+        self.highDB = summary.high
+        self.bandsDB = normalized
+        self.isEnabled = isEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case lowDB
+        case midDB
+        case highDB
+        case bandsDB
+        case isEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let low = try c.decodeIfPresent(Double.self, forKey: .lowDB) ?? 0
+        let mid = try c.decodeIfPresent(Double.self, forKey: .midDB) ?? 0
+        let high = try c.decodeIfPresent(Double.self, forKey: .highDB) ?? 0
+        let enabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        let decodedBands = try c.decodeIfPresent([Double].self, forKey: .bandsDB)
+        self.init(
+            lowDB: low,
+            midDB: mid,
+            highDB: high,
+            bandsDB: decodedBands,
+            isEnabled: enabled
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(lowDB, forKey: .lowDB)
+        try c.encode(midDB, forKey: .midDB)
+        try c.encode(highDB, forKey: .highDB)
+        try c.encode(bandsDB, forKey: .bandsDB)
+        try c.encode(isEnabled, forKey: .isEnabled)
     }
 
     public static func clamp(_ db: Double) -> Double {
@@ -246,34 +349,118 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         return min(max(db, minDB), maxDB)
     }
 
-    /// Combines Master EQ with an individual app's EQ, clamped safely to [-12, +12] dB per band.
-    public func combined(with other: DropletThreeBandEQ) -> DropletThreeBandEQ {
-        let aEnabled = isEnabled && !isFlat
-        let bEnabled = other.isEnabled && !other.isFlat
-        if !aEnabled && !bEnabled { return .flat }
-        let aLow = aEnabled ? lowDB : 0
-        let aMid = aEnabled ? midDB : 0
-        let aHigh = aEnabled ? highDB : 0
-        let bLow = bEnabled ? other.lowDB : 0
-        let bMid = bEnabled ? other.midDB : 0
-        let bHigh = bEnabled ? other.highDB : 0
-        return DropletThreeBandEQ(
-            lowDB: Self.clamp(aLow + bLow),
-            midDB: Self.clamp(aMid + bMid),
-            highDB: Self.clamp(aHigh + bHigh),
-            isEnabled: true
-        )
+    public static func normalizedTenBands(_ raw: [Double]) -> [Double] {
+        var out = Array(repeating: 0.0, count: bandCount)
+        let limit = min(raw.count, bandCount)
+        for i in 0..<limit {
+            out[i] = clamp(raw[i])
+        }
+        return out
     }
 
     /// Projects LOW / MID / HIGH gains smoothly onto 10 ISO peaking biquad bands.
-    public var tenBandGainsDB: [Float] {
+    public static func projectedTenBands(low: Double, mid: Double, high: Double) -> [Double] {
         let lowWeights:  [Double] = [1.00, 1.00, 0.90, 0.55, 0.15, 0.00, 0.00, 0.00, 0.00, 0.00]
         let midWeights:  [Double] = [0.00, 0.00, 0.10, 0.45, 0.85, 1.00, 0.85, 0.35, 0.05, 0.00]
         let highWeights: [Double] = [0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.15, 0.65, 0.95, 1.00]
 
-        return (0..<Self.bandCount).map { i in
-            let combined = lowDB * lowWeights[i] + midDB * midWeights[i] + highDB * highWeights[i]
-            return Float(Self.clamp(combined))
+        return (0..<bandCount).map { i in
+            clamp(low * lowWeights[i] + mid * midWeights[i] + high * highWeights[i])
+        }
+    }
+
+    /// Summarizes 10 ISO bands into approximate LOW / MID / HIGH gains for Basic mode display.
+    public static func summaryThreeBands(from bands: [Double]) -> (low: Double, mid: Double, high: Double) {
+        let b = normalizedTenBands(bands)
+        let low = clamp((b[0] + b[1] + b[2]) / 3.0)
+        let mid = clamp((b[3] + b[4] + b[5] + b[6]) / 4.0)
+        let high = clamp((b[7] + b[8] + b[9]) / 3.0)
+        return (low, mid, high)
+    }
+
+    /// Returns a copy after updating one Basic band and projecting cleanly onto the 10-band curve.
+    public func updatingBasicBand(low: Double? = nil, mid: Double? = nil, high: Double? = nil) -> DropletThreeBandEQ {
+        let nextLow = Self.clamp(low ?? lowDB)
+        let nextMid = Self.clamp(mid ?? midDB)
+        let nextHigh = Self.clamp(high ?? highDB)
+        return DropletThreeBandEQ(
+            lowDB: nextLow,
+            midDB: nextMid,
+            highDB: nextHigh,
+            bandsDB: Self.projectedTenBands(low: nextLow, mid: nextMid, high: nextHigh),
+            isEnabled: true
+        )
+    }
+
+    /// Returns a copy after updating a single Advanced ISO band (`0..<10`) while preserving exact 10-band state.
+    public func updatingAdvancedBand(at index: Int, db: Double) -> DropletThreeBandEQ {
+        var nextBands = Self.normalizedTenBands(bandsDB)
+        if index >= 0 && index < Self.bandCount {
+            nextBands[index] = Self.clamp(db)
+        }
+        return DropletThreeBandEQ(bandsDB: nextBands, isEnabled: true)
+    }
+
+    public func isApproximatelyEqual(to other: DropletThreeBandEQ, for mode: DropletEQMode) -> Bool {
+        guard isEnabled == other.isEnabled else { return false }
+        switch mode {
+        case .basic:
+            return abs(lowDB - other.lowDB) < 0.05
+                && abs(midDB - other.midDB) < 0.05
+                && abs(highDB - other.highDB) < 0.05
+        case .advanced:
+            let a = Self.normalizedTenBands(bandsDB)
+            let b = Self.normalizedTenBands(other.bandsDB)
+            for i in 0..<Self.bandCount where abs(a[i] - b[i]) >= 0.05 {
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Combines Master EQ with an individual app's EQ, clamped safely to [-12, +12] dB per band.
+    public func combined(with other: DropletThreeBandEQ, mode: DropletEQMode = .basic) -> DropletThreeBandEQ {
+        let aEnabled = isEnabled && !isFlat(for: mode)
+        let bEnabled = other.isEnabled && !other.isFlat(for: mode)
+        if !aEnabled && !bEnabled { return .flat }
+
+        switch mode {
+        case .basic:
+            let aLow = aEnabled ? lowDB : 0
+            let aMid = aEnabled ? midDB : 0
+            let aHigh = aEnabled ? highDB : 0
+            let bLow = bEnabled ? other.lowDB : 0
+            let bMid = bEnabled ? other.midDB : 0
+            let bHigh = bEnabled ? other.highDB : 0
+            return DropletThreeBandEQ(
+                lowDB: Self.clamp(aLow + bLow),
+                midDB: Self.clamp(aMid + bMid),
+                highDB: Self.clamp(aHigh + bHigh),
+                isEnabled: true
+            )
+
+        case .advanced:
+            let aBands = aEnabled ? Self.normalizedTenBands(bandsDB) : Array(repeating: 0.0, count: Self.bandCount)
+            let bBands = bEnabled ? Self.normalizedTenBands(other.bandsDB) : Array(repeating: 0.0, count: Self.bandCount)
+            let merged = (0..<Self.bandCount).map { i in
+                Self.clamp(aBands[i] + bBands[i])
+            }
+            return DropletThreeBandEQ(bandsDB: merged, isEnabled: true)
+        }
+    }
+
+    /// Projects LOW / MID / HIGH gains smoothly onto 10 ISO peaking biquad bands.
+    public var tenBandGainsDB: [Float] {
+        Self.projectedTenBands(low: lowDB, mid: midDB, high: highDB).map { Float($0) }
+    }
+
+    /// Effective 10 ISO peaking biquad gains for the active equalizer mode.
+    public func effectiveTenBandGainsDB(for mode: DropletEQMode) -> [Float] {
+        switch mode {
+        case .basic:
+            return tenBandGainsDB
+        case .advanced:
+            return Self.normalizedTenBands(bandsDB).map { Float($0) }
         }
     }
 

@@ -496,8 +496,8 @@ final class DropletCoreAudioTap {
         self.targetDeviceUID = targetDeviceUID
     }
 
-    func updateEQ(_ eq: DropletThreeBandEQ) {
-        renderState.eqProcessor.updateEQ(eq)
+    func updateEQ(_ eq: DropletThreeBandEQ, mode: DropletEQMode = .basic) {
+        renderState.eqProcessor.updateEQ(eq, mode: mode)
     }
 
     func updateWaveformSensitivity(_ config: DropletWaveformSensitivityConfig) {

@@ -580,7 +580,7 @@ private struct AudioControlShelfSlidersContent: View {
                 }
             )
         )
-        if !engine.masterEQ.isFlat {
+        if !engine.masterEQ.isFlat(for: engine.equalizerMode) {
             items.append(
                 DropletLiquidMenuItem(
                     title: "Reset Master EQ to Flat",
@@ -962,7 +962,7 @@ private struct AudioControlMixerContent: View {
             )
         )
 
-        if !engine.masterEQ.isFlat {
+        if !engine.masterEQ.isFlat(for: engine.equalizerMode) {
             items.append(
                 DropletLiquidMenuItem(
                     title: "Reset Master EQ to Flat",
@@ -1148,8 +1148,10 @@ private struct AudioControlMixerContent: View {
                         )
 
                         if isMasterEQExpanded {
-                            InlineThreeBandEqualizerView(
+                            InlineEqualizerView(
                                 engine: engine,
+                                mode: engine.equalizerMode,
+                                appearance: engine.equalizerAppearance,
                                 target: .master,
                                 eq: engine.masterEQ,
                                 isPreview: isPreview,
@@ -1437,8 +1439,10 @@ private struct AudioControlMixerContent: View {
                     )
 
                     if isSelectedEQ {
-                        InlineThreeBandEqualizerView(
+                        InlineEqualizerView(
                             engine: engine,
+                            mode: engine.equalizerMode,
+                            appearance: engine.equalizerAppearance,
                             target: .app(app.id),
                             eq: app.eq,
                             isPreview: isPreview,
@@ -2242,10 +2246,12 @@ private struct AppVolumeSliderPill: View {
     }
 }
 
-// MARK: - Native Apple AirPods 3-Band Equalizer View (1:1 Holy Reference Spec)
+// MARK: - Inline Equalizer View (Basic 3-Band & Advanced 10-Band × Live Waveform & Native Liquid Glass Sliders)
 
-private struct InlineThreeBandEqualizerView: View {
+private struct InlineEqualizerView: View {
     let engine: DropletAudioEngine
+    let mode: DropletEQMode
+    let appearance: DropletEQAppearance
     let target: DropletAudioEngine.EQTarget
     let eq: DropletThreeBandEQ
     let isPreview: Bool
@@ -2254,71 +2260,90 @@ private struct InlineThreeBandEqualizerView: View {
     let onReset: () -> Void
     let onClose: () -> Void
 
-    private enum Band: Int, CaseIterable {
-        case low = 0
-        case mid = 1
-        case high = 2
+    private static let basicLabels: [String] = ["LOW", "MID", "HIGH"]
+    private static let basicNormalizedX: [CGFloat] = [0.20, 0.50, 0.80]
 
-        var title: String {
-            switch self {
-            case .low: return "LOW"
-            case .mid: return "MID"
-            case .high: return "HIGH"
-            }
-        }
-
-        var normalizedX: CGFloat {
-            switch self {
-            case .low: return 0.20
-            case .mid: return 0.50
-            case .high: return 0.80
-            }
-        }
-    }
-
-    @State private var activeBand: Band?
-    @State private var hoveredBand: Band?
+    @State private var activeBandIndex: Int?
+    @State private var hoveredBandIndex: Int?
     @State private var isResetHovered = false
     @State private var dragEQ: DropletThreeBandEQ? = nil
 
     private let plotHorizontalInset: CGFloat = 12
-    private let verticalInset: CGFloat = 18
+    private var verticalInset: CGFloat { mode == .advanced ? 20 : 18 }
+
+    private var bandCount: Int {
+        mode == .advanced ? DropletThreeBandEQ.bandCount : 3
+    }
+
+    private var bandLabels: [String] {
+        mode == .advanced ? DropletThreeBandEQ.isoFrequencyLabels : Self.basicLabels
+    }
 
     private var displayedEQ: DropletThreeBandEQ {
         dragEQ ?? eq
     }
 
-    private func gain(for band: Band) -> Double {
+    private var isDisplayedFlat: Bool {
+        displayedEQ.isFlat(for: mode)
+    }
+
+    private func gain(for bandIndex: Int) -> Double {
         let current = displayedEQ
-        switch band {
-        case .low: return current.lowDB
-        case .mid: return current.midDB
-        case .high: return current.highDB
+        switch mode {
+        case .basic:
+            switch bandIndex {
+            case 0: return current.lowDB
+            case 1: return current.midDB
+            default: return current.highDB
+            }
+        case .advanced:
+            guard bandIndex >= 0 && bandIndex < current.bandsDB.count else { return 0 }
+            return current.bandsDB[bandIndex]
         }
     }
 
-    private func makeUpdatedEQ(_ db: Double, for band: Band) -> DropletThreeBandEQ {
-        var next = displayedEQ
-        next.isEnabled = true
-        let clamped = DropletThreeBandEQ.clamp(db)
-        switch band {
-        case .low: next.lowDB = clamped
-        case .mid: next.midDB = clamped
-        case .high: next.highDB = clamped
+    private func makeUpdatedEQ(_ db: Double, for bandIndex: Int) -> DropletThreeBandEQ {
+        let current = displayedEQ
+        switch mode {
+        case .basic:
+            switch bandIndex {
+            case 0: return current.updatingBasicBand(low: db)
+            case 1: return current.updatingBasicBand(mid: db)
+            default: return current.updatingBasicBand(high: db)
+            }
+        case .advanced:
+            return current.updatingAdvancedBand(at: bandIndex, db: db)
         }
-        return next
     }
 
-    private func previewGain(_ db: Double, for band: Band) {
-        let next = makeUpdatedEQ(db, for: band)
+    private func previewGain(_ db: Double, for bandIndex: Int) {
+        let next = makeUpdatedEQ(db, for: bandIndex)
         dragEQ = next
         onPreviewEQ(next)
     }
 
-    private func commitGain(_ db: Double, for band: Band) {
-        let next = makeUpdatedEQ(db, for: band)
+    private func commitGain(_ db: Double, for bandIndex: Int) {
+        let next = makeUpdatedEQ(db, for: bandIndex)
         dragEQ = nil
         onUpdateEQ(next)
+    }
+
+    /// Horizontal center X for band `index` in a plot of `width`.
+    /// - Basic (3-band): exact 20% / 50% / 80% matching the PDF.
+    /// - Advanced (10-band): evenly spaced with balanced leading inset and room at the upper-right
+    ///   so the `16K` slider/handle clears the top-right Reset button cleanly.
+    private func bandX(for index: Int, in width: CGFloat) -> CGFloat {
+        switch mode {
+        case .basic:
+            let clamped = min(max(index, 0), Self.basicNormalizedX.count - 1)
+            return Self.basicNormalizedX[clamped] * width
+        case .advanced:
+            let leadingInset = max(20, width * 0.072)
+            let trailingInset = max(36, width * 0.122)
+            let span = max(width - leadingInset - trailingInset, 1)
+            let fraction = CGFloat(index) / CGFloat(max(DropletThreeBandEQ.bandCount - 1, 1))
+            return leadingInset + span * fraction
+        }
     }
 
     private func yPosition(forDB db: Double, in height: CGFloat) -> CGFloat {
@@ -2359,121 +2384,36 @@ private struct InlineThreeBandEqualizerView: View {
     var body: some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
-                // Main EQ graph + live 60fps vDSP FFT waveform + Apple Liquid Glass handles
+                // Main EQ interactive stage (same exact aspect ratio across all 4 modes)
                 GeometryReader { geo in
                     let width = max(geo.size.width, 1)
                     let height = max(geo.size.height, 1)
 
-                    ZStack {
-                        // Static backdrop (MID zone + 3 dashed guides) — drawn once per resize, never 60x/sec
-                        Canvas { ctx, size in
-                            drawEQBackdrop(in: &ctx, size: size)
-                        }
-                        .allowsHitTesting(false)
-
-                        // Live 60fps vDSP FFT waveform only (single batched GPU Path fill, zero curve/backdrop churn)
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPreview)) { _ in
-                            let liveSpectrum = engine.liveSpectrumValues(for: target, isPreview: isPreview)
-                            Canvas { ctx, size in
-                                drawEQWaveform(in: &ctx, size: size, spectrum: liveSpectrum)
-                            }
-                        }
-                        .allowsHitTesting(false)
-
-                        // Zero-bounce EQ curve & handle motion (instant 1:1 tracking while dragging, zero-bounce easeOut otherwise)
-                        let eqCurveAnimation: Animation? = (activeBand != nil)
-                            ? nil
-                            : engine.sliderBarAnimationSpeed.eqAnimation
-                        let curveShape = EQCurveShape(
-                            lowDB: displayedEQ.lowDB,
-                            midDB: displayedEQ.midDB,
-                            highDB: displayedEQ.highDB,
-                            plotHorizontalInset: plotHorizontalInset,
-                            verticalInset: verticalInset
-                        )
-                        curveShape
-                            .stroke(
-                                AudioMixerPalette.eqCardCharcoal.opacity(0.92),
-                                style: Self.curveBackingStyle
-                            )
-                            .animation(eqCurveAnimation, value: displayedEQ)
-                            .allowsHitTesting(false)
-
-                        curveShape
-                            .stroke(
-                                LinearGradient(
-                                    gradient: Self.curveGradient,
-                                    startPoint: UnitPoint(x: 0.5, y: verticalInset / height),
-                                    endPoint: UnitPoint(x: 0.5, y: max((height - verticalInset) / height, 0.01))
-                                ),
-                                style: Self.curveStrokeStyle
-                            )
-                            .animation(eqCurveAnimation, value: displayedEQ)
-                            .allowsHitTesting(false)
-
-                        // Three 1:1 Apple AirPods EQ handles (solid colored dot resting -> Liquid Glass orb when pressed, zero bounce)
-                        ForEach(Band.allCases, id: \.self) { band in
-                            let bandDB = gain(for: band)
-                            let handleX = band.normalizedX * width
-                            let handleY = yPosition(forDB: bandDB, in: height)
-                            let isPressed = activeBand == band
-                            let isHovered = hoveredBand == band
-                            let color = dotColor(forDB: bandDB)
-
-                            EQBandHandleThumb(
-                                color: color,
-                                isPressed: isPressed,
-                                isHovered: isHovered
-                            )
-                            .frame(width: 34, height: 34) // generous hit target without visual halo
-                            .contentShape(Circle())
-                            .position(x: handleX, y: handleY)
-                            .animation(eqCurveAnimation, value: handleY)
-                            .onHover { hovering in
-                                hoveredBand = hovering ? band : (hoveredBand == band ? nil : hoveredBand)
-                                if hovering {
-                                    NSCursor.pointingHand.set()
-                                } else if activeBand == nil {
-                                    NSCursor.arrow.set()
-                                }
-                            }
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { value in
-                                        if activeBand != band {
-                                            activeBand = band
-                                        }
-                                        let nextDB = db(forY: value.location.y, in: height)
-                                        previewGain(nextDB, for: band)
-                                    }
-                                    .onEnded { value in
-                                        let nextDB = db(forY: value.location.y, in: height)
-                                        activeBand = nil
-                                        commitGain(nextDB, for: band)
-                                    }
-                            )
-                            .onTapGesture(count: 2) {
-                                withAnimation(engine.sliderBarAnimationSpeed.eqAnimation) {
-                                    commitGain(0, for: band)
-                                }
-                            }
-                            .help("\(band.title): \(formattedDB(bandDB)) (double-click to reset)")
+                    Group {
+                        switch appearance {
+                        case .liveWaveform:
+                            liveWaveformStage(width: width, height: height)
+                        case .slider:
+                            nativeSliderStage(width: width, height: height)
                         }
                     }
                 }
                 .aspectRatio(2.02, contentMode: .fit)
                 .padding(.top, 10)
 
-                // Band Labels centered dead-under their respective vertical dashed lines
+                // Axis Labels centered directly under their vertical sliders / dashed guides
                 GeometryReader { geo in
                     let width = max(geo.size.width, 1)
+                    let labels = bandLabels
                     ZStack {
-                        ForEach(Band.allCases, id: \.self) { band in
-                            Text(band.title)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .tracking(0.6)
+                        ForEach(0..<labels.count, id: \.self) { idx in
+                            Text(labels[idx])
+                                .font(.system(size: mode == .advanced ? 9.5 : 10.5, weight: .medium))
+                                .tracking(mode == .advanced ? 0.1 : 0.6)
                                 .foregroundStyle(AudioMixerPalette.eqMutedLabel)
-                                .position(x: band.normalizedX * width, y: geo.size.height * 0.5)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .position(x: bandX(for: idx, in: width), y: geo.size.height * 0.5)
                         }
                     }
                 }
@@ -2484,8 +2424,8 @@ private struct InlineThreeBandEqualizerView: View {
 
             // Overlaid top controls: drag-only dB badge (top-left) + circular icon Reset button (top-right, matching PDF 1:1)
             HStack(spacing: 6) {
-                if let activeBand {
-                    Text("\(activeBand.title)  \(formattedDB(gain(for: activeBand)))")
+                if let activeBandIndex, activeBandIndex < bandLabels.count {
+                    Text("\(bandLabels[activeBandIndex])  \(formattedDB(gain(for: activeBandIndex)))")
                         .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.82))
                         .padding(.horizontal, 8)
@@ -2501,33 +2441,38 @@ private struct InlineThreeBandEqualizerView: View {
                 Spacer(minLength: 4)
 
                 Button {
-                    withAnimation(engine.sliderBarAnimationSpeed.eqAnimation) {
+                    if appearance == .slider {
                         dragEQ = nil
                         onReset()
+                    } else {
+                        withAnimation(engine.sliderBarAnimationSpeed.eqAnimation) {
+                            dragEQ = nil
+                            onReset()
+                        }
                     }
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(
-                            displayedEQ.isFlat
+                            isDisplayedFlat
                                 ? Color.white.opacity(0.45)
                                 : (isResetHovered ? Color.white : Color.white.opacity(0.84))
                         )
-                        .frame(width: 24, height: 24)
+                        .frame(width: 22, height: 22)
                         .background(
                             Circle()
-                                .fill(Color.white.opacity(isResetHovered && !displayedEQ.isFlat ? 0.18 : 0.11))
+                                .fill(Color.white.opacity(isResetHovered && !isDisplayedFlat ? 0.18 : 0.11))
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(displayedEQ.isFlat)
+                .disabled(isDisplayedFlat)
                 .onHover { isResetHovered = $0 }
-                .help("Reset LOW, MID, and HIGH bands to 0 dB")
+                .help(mode == .advanced ? "Reset all 10 frequency bands to 0 dB" : "Reset LOW, MID, and HIGH bands to 0 dB")
                 .accessibilityLabel("Reset Equalizer")
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .padding(.top, 8)
-            .animation(.easeOut(duration: 0.14), value: activeBand != nil)
+            .animation(.easeOut(duration: 0.14), value: activeBandIndex != nil)
         }
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -2536,7 +2481,20 @@ private struct InlineThreeBandEqualizerView: View {
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .textSelection(.disabled)
         .onAppear {
-            if !isPreview {
+            if !isPreview && appearance == .liveWaveform {
+                engine.ensureSpectrumTaps(for: target)
+            }
+        }
+        .onChange(of: mode) { _, _ in
+            dragEQ = nil
+            activeBandIndex = nil
+            hoveredBandIndex = nil
+        }
+        .onChange(of: appearance) { _, nextAppearance in
+            dragEQ = nil
+            activeBandIndex = nil
+            hoveredBandIndex = nil
+            if !isPreview && nextAppearance == .liveWaveform {
                 engine.ensureSpectrumTaps(for: target)
             }
         }
@@ -2552,8 +2510,238 @@ private struct InlineThreeBandEqualizerView: View {
                     systemImage: "arrow.counterclockwise",
                     beginsGroup: true,
                     action: onReset
+                ),
+                DropletLiquidMenuItem(
+                    title: "Mode",
+                    systemImage: "slider.horizontal.3",
+                    beginsGroup: true,
+                    children: [
+                        DropletLiquidMenuItem(
+                            title: "Basic (3-Band)",
+                            systemImage: "slider.vertical.3",
+                            isSelected: engine.equalizerMode == .basic,
+                            action: {
+                                withAnimation(DroppyAnimation.state) {
+                                    engine.equalizerMode = .basic
+                                }
+                            }
+                        ),
+                        DropletLiquidMenuItem(
+                            title: "Advanced (10-Band)",
+                            systemImage: "chart.bar.xaxis",
+                            isSelected: engine.equalizerMode == .advanced,
+                            action: {
+                                withAnimation(DroppyAnimation.state) {
+                                    engine.equalizerMode = .advanced
+                                }
+                            }
+                        )
+                    ]
+                ),
+                DropletLiquidMenuItem(
+                    title: "Appearance",
+                    systemImage: "sparkles",
+                    children: [
+                        DropletLiquidMenuItem(
+                            title: "Live waveform",
+                            systemImage: "waveform",
+                            isSelected: engine.equalizerAppearance == .liveWaveform,
+                            action: {
+                                withAnimation(DroppyAnimation.state) {
+                                    engine.equalizerAppearance = .liveWaveform
+                                }
+                            }
+                        ),
+                        DropletLiquidMenuItem(
+                            title: "Slider",
+                            systemImage: "slider.vertical.3",
+                            isSelected: engine.equalizerAppearance == .slider,
+                            action: {
+                                withAnimation(DroppyAnimation.state) {
+                                    engine.equalizerAppearance = .slider
+                                }
+                            }
+                        )
+                    ]
                 )
             ]
+        }
+    }
+
+    // MARK: - Appearance 1: Live Waveform + Interactive Curve (3-Band Basic & 10-Band Advanced)
+
+    @ViewBuilder
+    private func liveWaveformStage(width: CGFloat, height: CGFloat) -> some View {
+        let eqCurveAnimation: Animation? = (activeBandIndex != nil)
+            ? nil
+            : engine.sliderBarAnimationSpeed.eqAnimation
+
+        ZStack {
+            // Static backdrop (Basic: MID zone + 3 dashed guides; Advanced: 10 dashed guides)
+            Canvas { ctx, size in
+                drawEQBackdrop(in: &ctx, size: size)
+            }
+            .allowsHitTesting(false)
+
+            // Live 60fps vDSP FFT waveform only (single batched GPU Path fill, zero curve/backdrop churn)
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPreview)) { _ in
+                let liveSpectrum = engine.liveSpectrumValues(for: target, isPreview: isPreview)
+                Canvas { ctx, size in
+                    drawEQWaveform(in: &ctx, size: size, spectrum: liveSpectrum)
+                }
+            }
+            .allowsHitTesting(false)
+
+            // Zero-bounce EQ curve (3-band S-curve in Basic, Fritsch-Carlson monotone 10-band spline in Advanced)
+            if mode == .basic {
+                let curveShape = EQCurveShape(
+                    lowDB: displayedEQ.lowDB,
+                    midDB: displayedEQ.midDB,
+                    highDB: displayedEQ.highDB,
+                    plotHorizontalInset: plotHorizontalInset,
+                    verticalInset: verticalInset
+                )
+                curveShape
+                    .stroke(
+                        AudioMixerPalette.eqCardCharcoal.opacity(0.92),
+                        style: Self.curveBackingStyle
+                    )
+                    .animation(eqCurveAnimation, value: displayedEQ)
+                    .allowsHitTesting(false)
+
+                curveShape
+                    .stroke(
+                        LinearGradient(
+                            gradient: Self.curveGradient,
+                            startPoint: UnitPoint(x: 0.5, y: verticalInset / height),
+                            endPoint: UnitPoint(x: 0.5, y: max((height - verticalInset) / height, 0.01))
+                        ),
+                        style: Self.curveStrokeStyle
+                    )
+                    .animation(eqCurveAnimation, value: displayedEQ)
+                    .allowsHitTesting(false)
+            } else {
+                let leadingInset = max(20, width * 0.072)
+                let trailingInset = max(36, width * 0.122)
+                let curveShape = TenBandEQCurveShape(
+                    bands: AnimatableTenBands(displayedEQ.bandsDB),
+                    plotHorizontalInset: plotHorizontalInset,
+                    leadingBandInset: leadingInset,
+                    trailingBandInset: trailingInset,
+                    verticalInset: verticalInset
+                )
+                curveShape
+                    .stroke(
+                        AudioMixerPalette.eqCardCharcoal.opacity(0.92),
+                        style: Self.advancedCurveBackingStyle
+                    )
+                    .animation(eqCurveAnimation, value: displayedEQ)
+                    .allowsHitTesting(false)
+
+                curveShape
+                    .stroke(
+                        LinearGradient(
+                            gradient: Self.curveGradient,
+                            startPoint: UnitPoint(x: 0.5, y: verticalInset / height),
+                            endPoint: UnitPoint(x: 0.5, y: max((height - verticalInset) / height, 0.01))
+                        ),
+                        style: Self.advancedCurveStrokeStyle
+                    )
+                    .animation(eqCurveAnimation, value: displayedEQ)
+                    .allowsHitTesting(false)
+            }
+
+            // Interactive band handles (3 handles in Basic, 10 handles in Advanced)
+            let labels = bandLabels
+            let hitWidth: CGFloat = mode == .advanced ? max(22, (width - 50) / 9.0) : 34
+            ForEach(0..<labels.count, id: \.self) { idx in
+                let bandDB = gain(for: idx)
+                let handleX = bandX(for: idx, in: width)
+                let handleY = yPosition(forDB: bandDB, in: height)
+                let isPressed = activeBandIndex == idx
+                let isHovered = hoveredBandIndex == idx
+                let color = dotColor(forDB: bandDB)
+
+                EQBandHandleThumb(
+                    color: color,
+                    isPressed: isPressed,
+                    isHovered: isHovered,
+                    isCompact: mode == .advanced
+                )
+                .frame(width: hitWidth, height: 34)
+                .contentShape(Rectangle())
+                .position(x: handleX, y: handleY)
+                .animation(eqCurveAnimation, value: handleY)
+                .onHover { hovering in
+                    hoveredBandIndex = hovering ? idx : (hoveredBandIndex == idx ? nil : hoveredBandIndex)
+                    if hovering {
+                        NSCursor.pointingHand.set()
+                    } else if activeBandIndex == nil {
+                        NSCursor.arrow.set()
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            if activeBandIndex != idx {
+                                activeBandIndex = idx
+                            }
+                            let nextDB = db(forY: value.location.y, in: height)
+                            previewGain(nextDB, for: idx)
+                        }
+                        .onEnded { value in
+                            let nextDB = db(forY: value.location.y, in: height)
+                            activeBandIndex = nil
+                            commitGain(nextDB, for: idx)
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(engine.sliderBarAnimationSpeed.eqAnimation) {
+                        commitGain(0, for: idx)
+                    }
+                }
+                .help("\(labels[idx]): \(formattedDB(bandDB)) (double-click to reset)")
+            }
+        }
+    }
+
+    // MARK: - Appearance 2: Real Native macOS Liquid Glass Vertical Sliders (3-Band Basic & 10-Band Advanced)
+
+    @ViewBuilder
+    private func nativeSliderStage(width: CGFloat, height: CGFloat) -> some View {
+        let labels = bandLabels
+        let sliderTopPad: CGFloat = 10
+        let sliderBottomPad: CGFloat = 8
+        let sliderHeight = max(height - sliderTopPad - sliderBottomPad, 64)
+        let sliderCenterY = sliderTopPad + sliderHeight * 0.5
+        let columnWidth: CGFloat = mode == .advanced ? min(24, max(18, (width - 56) / 9.5)) : 26
+
+        ZStack {
+            ForEach(0..<labels.count, id: \.self) { idx in
+                let bandDB = gain(for: idx)
+                NativeLiquidGlassVerticalSlider(
+                    value: bandDB,
+                    range: DropletThreeBandEQ.minDB...DropletThreeBandEQ.maxDB,
+                    onDragBegan: {
+                        activeBandIndex = idx
+                    },
+                    onPreview: { nextDB in
+                        if activeBandIndex != idx {
+                            activeBandIndex = idx
+                        }
+                        previewGain(nextDB, for: idx)
+                    },
+                    onCommit: { finalDB in
+                        activeBandIndex = nil
+                        commitGain(finalDB, for: idx)
+                    }
+                )
+                .id("\(mode.rawValue)-\(idx)")
+                .frame(width: columnWidth, height: sliderHeight)
+                .position(x: bandX(for: idx, in: width), y: sliderCenterY)
+                .help("\(labels[idx]): \(formattedDB(bandDB))")
+                .accessibilityLabel("\(labels[idx]) band")
+            }
         }
     }
 
@@ -2570,6 +2758,12 @@ private struct InlineThreeBandEqualizerView: View {
         .init(color: .white.opacity(0.00), location: 0.00),
         .init(color: .white.opacity(0.22), location: 0.12),
         .init(color: .white.opacity(0.22), location: 0.88),
+        .init(color: .white.opacity(0.00), location: 1.00)
+    ])
+    private static let advancedDashGradient = Gradient(stops: [
+        .init(color: .white.opacity(0.00), location: 0.00),
+        .init(color: .white.opacity(0.17), location: 0.12),
+        .init(color: .white.opacity(0.17), location: 0.88),
         .init(color: .white.opacity(0.00), location: 1.00)
     ])
 
@@ -2595,37 +2789,43 @@ private struct InlineThreeBandEqualizerView: View {
 
     private static let curveBackingStyle = StrokeStyle(lineWidth: 6.0, lineCap: .round, lineJoin: .round)
     private static let curveStrokeStyle = StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
+    private static let advancedCurveBackingStyle = StrokeStyle(lineWidth: 5.0, lineCap: .round, lineJoin: .round)
+    private static let advancedCurveStrokeStyle = StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
 
     private func drawEQBackdrop(in ctx: inout GraphicsContext, size: CGSize) {
         let w = size.width
         let h = size.height
-        let lowX = Band.low.normalizedX * w
-        let midX = Band.mid.normalizedX * w
-        let highX = Band.high.normalizedX * w
 
-        // 1. Subtle Vertical MID Zone Glow Band
-        let zoneLeft = (lowX + midX) * 0.5
-        let zoneRight = (midX + highX) * 0.5
-        let zoneRect = CGRect(x: zoneLeft, y: 0, width: zoneRight - zoneLeft, height: h)
-        ctx.fill(
-            Path(zoneRect),
-            with: .linearGradient(
-                Self.midZoneGradient,
-                startPoint: CGPoint(x: midX, y: 0),
-                endPoint: CGPoint(x: midX, y: h)
+        if mode == .basic {
+            let lowX = bandX(for: 0, in: w)
+            let midX = bandX(for: 1, in: w)
+            let highX = bandX(for: 2, in: w)
+
+            // 1. Subtle Vertical MID Zone Glow Band (Basic / Simple Mode)
+            let zoneLeft = (lowX + midX) * 0.5
+            let zoneRight = (midX + highX) * 0.5
+            let zoneRect = CGRect(x: zoneLeft, y: 0, width: zoneRight - zoneLeft, height: h)
+            ctx.fill(
+                Path(zoneRect),
+                with: .linearGradient(
+                    Self.midZoneGradient,
+                    startPoint: CGPoint(x: midX, y: 0),
+                    endPoint: CGPoint(x: midX, y: h)
+                )
             )
-        )
+        }
 
-        // 2. Three Vertical Dashed Guide Lines batched into one single stroke call
+        // 2. Vertical Dashed Guide Lines batched into one single stroke call (3 in Basic, 10 in Advanced)
         var dashedLines = Path()
-        for xPos in [lowX, midX, highX] {
+        for idx in 0..<bandCount {
+            let xPos = bandX(for: idx, in: w)
             dashedLines.move(to: CGPoint(x: xPos, y: 2))
             dashedLines.addLine(to: CGPoint(x: xPos, y: h - 2))
         }
         ctx.stroke(
             dashedLines,
             with: .linearGradient(
-                Self.dashGradient,
+                mode == .advanced ? Self.advancedDashGradient : Self.dashGradient,
                 startPoint: CGPoint(x: 0, y: 2),
                 endPoint: CGPoint(x: 0, y: h - 2)
             ),
@@ -2637,8 +2837,8 @@ private struct InlineThreeBandEqualizerView: View {
         let w = size.width
         let h = size.height
         let midY = h * 0.5
-        let plotLeft = plotHorizontalInset
-        let plotRight = max(w - plotHorizontalInset, plotLeft + 1)
+        let plotLeft: CGFloat = mode == .advanced ? max(plotHorizontalInset, bandX(for: 0, in: w) - 5) : plotHorizontalInset
+        let plotRight: CGFloat = mode == .advanced ? min(w - plotHorizontalInset, bandX(for: DropletThreeBandEQ.bandCount - 1, in: w) + 5) : max(w - plotHorizontalInset, plotLeft + 1)
 
         // Live 52-Bar Mirrored Multicolor Spectrum batched into ONE GPU fill call (52x fewer draw calls)
         let barCount = DropletThreeBandEQ.spectrumBarCount
@@ -2646,11 +2846,13 @@ private struct InlineThreeBandEqualizerView: View {
         let targetBarWidth: CGFloat = 2.8
         let targetGap: CGFloat = 1.9
         let targetSpan = targetBarWidth * CGFloat(barCount) + targetGap * CGFloat(barCount - 1)
-        let scale = plotWidth < targetSpan ? (plotWidth / targetSpan) : 1.0
+        let scale = (mode == .advanced || plotWidth < targetSpan) ? (plotWidth / targetSpan) : 1.0
         let barWidth = targetBarWidth * scale
         let gap = targetGap * scale
         let totalBarsWidth = barWidth * CGFloat(barCount) + gap * CGFloat(barCount - 1)
-        let startX = (w - totalBarsWidth) * 0.5
+        let startX = mode == .advanced
+            ? (plotLeft + (plotWidth - totalBarsWidth) * 0.5)
+            : ((w - totalBarsWidth) * 0.5)
         let maxBarSpan = max(h - 10, 1)
         let gradTopY = midY - maxBarSpan * 0.5
         let gradBottomY = midY + maxBarSpan * 0.5
@@ -2690,6 +2892,360 @@ private struct InlineThreeBandEqualizerView: View {
         let rounded = (db * 2).rounded() / 2
         if abs(rounded) < 0.05 { return "0.0 dB" }
         return rounded > 0 ? String(format: "+%.1f dB", rounded) : String(format: "%.1f dB", rounded)
+    }
+}
+
+/// Zero-allocation VectorArithmetic container for animating all 10 ISO bands simultaneously on GPU.
+private struct AnimatableTenBands: VectorArithmetic, Equatable {
+    var b0: Double
+    var b1: Double
+    var b2: Double
+    var b3: Double
+    var b4: Double
+    var b5: Double
+    var b6: Double
+    var b7: Double
+    var b8: Double
+    var b9: Double
+
+    static let zero = AnimatableTenBands(b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0, b6: 0, b7: 0, b8: 0, b9: 0)
+
+    init(b0: Double, b1: Double, b2: Double, b3: Double, b4: Double, b5: Double, b6: Double, b7: Double, b8: Double, b9: Double) {
+        self.b0 = b0; self.b1 = b1; self.b2 = b2; self.b3 = b3; self.b4 = b4
+        self.b5 = b5; self.b6 = b6; self.b7 = b7; self.b8 = b8; self.b9 = b9
+    }
+
+    init(_ array: [Double]) {
+        let b = DropletThreeBandEQ.normalizedTenBands(array)
+        self.init(b0: b[0], b1: b[1], b2: b[2], b3: b[3], b4: b[4], b5: b[5], b6: b[6], b7: b[7], b8: b[8], b9: b[9])
+    }
+
+    var values: [Double] {
+        [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9]
+    }
+
+    var magnitudeSquared: Double {
+        b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3 + b4 * b4
+            + b5 * b5 + b6 * b6 + b7 * b7 + b8 * b8 + b9 * b9
+    }
+
+    mutating func scale(by rhs: Double) {
+        b0 *= rhs; b1 *= rhs; b2 *= rhs; b3 *= rhs; b4 *= rhs
+        b5 *= rhs; b6 *= rhs; b7 *= rhs; b8 *= rhs; b9 *= rhs
+    }
+
+    static func + (lhs: Self, rhs: Self) -> Self {
+        Self(
+            b0: lhs.b0 + rhs.b0, b1: lhs.b1 + rhs.b1, b2: lhs.b2 + rhs.b2, b3: lhs.b3 + rhs.b3, b4: lhs.b4 + rhs.b4,
+            b5: lhs.b5 + rhs.b5, b6: lhs.b6 + rhs.b6, b7: lhs.b7 + rhs.b7, b8: lhs.b8 + rhs.b8, b9: lhs.b9 + rhs.b9
+        )
+    }
+
+    static func - (lhs: Self, rhs: Self) -> Self {
+        Self(
+            b0: lhs.b0 - rhs.b0, b1: lhs.b1 - rhs.b1, b2: lhs.b2 - rhs.b2, b3: lhs.b3 - rhs.b3, b4: lhs.b4 - rhs.b4,
+            b5: lhs.b5 - rhs.b5, b6: lhs.b6 - rhs.b6, b7: lhs.b7 - rhs.b7, b8: lhs.b8 - rhs.b8, b9: lhs.b9 - rhs.b9
+        )
+    }
+}
+
+/// Smooth Fritsch-Carlson monotone cubic Hermite spline passing through all 10 ISO EQ points
+/// with zero overshoot between neighboring bands and smooth horizontal lead-in/lead-out.
+private struct TenBandEQCurveShape: Shape {
+    var bands: AnimatableTenBands
+    let plotHorizontalInset: CGFloat
+    let leadingBandInset: CGFloat
+    let trailingBandInset: CGFloat
+    let verticalInset: CGFloat
+
+    var animatableData: AnimatableTenBands {
+        get { bands }
+        set { bands = newValue }
+    }
+
+    private func yPos(forDB db: Double, in height: CGFloat) -> CGFloat {
+        let usable = max(height - verticalInset * 2, 1)
+        let normalized = (DropletThreeBandEQ.maxDB - db) / (DropletThreeBandEQ.maxDB - DropletThreeBandEQ.minDB)
+        return verticalInset + CGFloat(normalized) * usable
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let vals = bands.values
+        let n = vals.count
+        guard n >= 2 else { return Path() }
+
+        let span = max(w - leadingBandInset - trailingBandInset, 1)
+        let points: [CGPoint] = (0..<n).map { i in
+            let x = leadingBandInset + span * (CGFloat(i) / CGFloat(n - 1))
+            let y = yPos(forDB: vals[i], in: h)
+            return CGPoint(x: x, y: y)
+        }
+
+        var dx = [CGFloat](repeating: 1, count: n - 1)
+        var delta = [CGFloat](repeating: 0, count: n - 1)
+        for i in 0..<(n - 1) {
+            dx[i] = max(points[i + 1].x - points[i].x, 0.001)
+            delta[i] = (points[i + 1].y - points[i].y) / dx[i]
+        }
+
+        // Smooth C1 horizontal endpoints + Fritsch-Carlson interior tangents
+        var m = [CGFloat](repeating: 0, count: n)
+        m[0] = 0
+        m[n - 1] = 0
+        for i in 1..<(n - 1) {
+            if delta[i - 1] * delta[i] <= 0 {
+                m[i] = 0
+            } else {
+                m[i] = 0.5 * (delta[i - 1] + delta[i])
+            }
+        }
+
+        // Enforce strict monotonicity so curve never overshoots or bulges between flat/steep bands
+        for i in 0..<(n - 1) {
+            if abs(delta[i]) < 1e-6 {
+                m[i] = 0
+                m[i + 1] = 0
+            } else {
+                let a = m[i] / delta[i]
+                let b = m[i + 1] / delta[i]
+                let h2 = a * a + b * b
+                if h2 > 9.0 {
+                    let tau = 3.0 / sqrt(h2)
+                    m[i] = tau * a * delta[i]
+                    m[i + 1] = tau * b * delta[i]
+                }
+            }
+        }
+
+        let plotLeft = max(plotHorizontalInset, points[0].x - 10)
+        let plotRight = min(w - plotHorizontalInset, points[n - 1].x + 10)
+
+        var path = Path()
+        path.move(to: CGPoint(x: plotLeft, y: points[0].y))
+        path.addLine(to: points[0])
+
+        for i in 0..<(n - 1) {
+            let p0 = points[i]
+            let p1 = points[i + 1]
+            let step = dx[i] / 3.0
+            let c1 = CGPoint(x: p0.x + step, y: p0.y + m[i] * step)
+            let c2 = CGPoint(x: p1.x - step, y: p1.y - m[i + 1] * step)
+            path.addCurve(to: p1, control1: c1, control2: c2)
+        }
+
+        path.addLine(to: CGPoint(x: plotRight, y: points[n - 1].y))
+        return path
+    }
+}
+
+/// Real native AppKit vertical `NSSlider` keeping the standard untouched `NSSliderCell` so macOS 26/27
+/// renders its authentic Liquid Glass thumb (`_NSCoreHostingView<SliderWrapper>`) with real vertical
+/// mouse tracking, paired with an always-blue lower-track backing layer for Droppy's non-activating panel.
+private struct NativeLiquidGlassVerticalSlider: NSViewRepresentable {
+    let value: Double
+    let range: ClosedRange<Double>
+    let onDragBegan: @MainActor () -> Void
+    let onPreview: @MainActor (Double) -> Void
+    let onCommit: @MainActor (Double) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onDragBegan: onDragBegan,
+            onPreview: onPreview,
+            onCommit: onCommit
+        )
+    }
+
+    func makeNSView(context: Context) -> EQNativeVerticalNSSlider {
+        let slider = EQNativeVerticalNSSlider(frame: NSRect(x: 0, y: 0, width: 22, height: 112))
+        slider.minValue = range.lowerBound
+        slider.maxValue = range.upperBound
+        slider.doubleValue = value
+        slider.target = context.coordinator
+        slider.action = #selector(Coordinator.valueChanged(_:))
+        slider.sendAction(on: [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        slider.updateBlueFillLayer()
+        return slider
+    }
+
+    func updateNSView(_ nsView: EQNativeVerticalNSSlider, context: Context) {
+        context.coordinator.onDragBegan = onDragBegan
+        context.coordinator.onPreview = onPreview
+        context.coordinator.onCommit = onCommit
+
+        if nsView.minValue != range.lowerBound { nsView.minValue = range.lowerBound }
+        if nsView.maxValue != range.upperBound { nsView.maxValue = range.upperBound }
+        if nsView.isUserDragging && (NSEvent.pressedMouseButtons & 1) == 0 {
+            nsView.isUserDragging = false
+        }
+        if !nsView.isUserDragging && abs(nsView.doubleValue - value) > 0.01 {
+            nsView.doubleValue = value
+        }
+        nsView.updateBlueFillLayer()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: EQNativeVerticalNSSlider, context: Context) -> CGSize? {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 22
+        let height = proposal.height.flatMap { $0.isFinite ? $0 : nil } ?? 112
+        return CGSize(width: width, height: height)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onDragBegan: @MainActor () -> Void
+        var onPreview: @MainActor (Double) -> Void
+        var onCommit: @MainActor (Double) -> Void
+        private var releaseWatchTask: Task<Void, Never>?
+
+        init(
+            onDragBegan: @escaping @MainActor () -> Void,
+            onPreview: @escaping @MainActor (Double) -> Void,
+            onCommit: @escaping @MainActor (Double) -> Void
+        ) {
+            self.onDragBegan = onDragBegan
+            self.onPreview = onPreview
+            self.onCommit = onCommit
+        }
+
+        deinit {
+            releaseWatchTask?.cancel()
+        }
+
+        @objc func valueChanged(_ sender: EQNativeVerticalNSSlider) {
+            let val = sender.doubleValue
+            sender.updateBlueFillLayer()
+
+            let eventType = NSApp.currentEvent?.type
+            switch eventType {
+            case .leftMouseDown, .leftMouseDragged:
+                if !sender.isUserDragging {
+                    sender.isUserDragging = true
+                    onDragBegan()
+                }
+                onPreview(val)
+                armReleaseWatch(for: sender)
+
+            case .leftMouseUp:
+                releaseWatchTask?.cancel()
+                releaseWatchTask = nil
+                sender.isUserDragging = false
+                onCommit(val)
+
+            default:
+                releaseWatchTask?.cancel()
+                releaseWatchTask = nil
+                sender.isUserDragging = false
+                onCommit(val)
+            }
+        }
+
+        /// Safety net in case macOS 26/27's hosted slider wrapper finishes mouse tracking without sending
+        /// a trailing action on mouse-up when the pointer didn't move on the final frame.
+        private func armReleaseWatch(for slider: EQNativeVerticalNSSlider) {
+            releaseWatchTask?.cancel()
+            releaseWatchTask = Task { @MainActor [weak self, weak slider] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    guard !Task.isCancelled, let self, let slider else { return }
+                    guard slider.isUserDragging else { return }
+                    if (NSEvent.pressedMouseButtons & 1) == 0 {
+                        slider.isUserDragging = false
+                        slider.updateBlueFillLayer()
+                        self.onCommit(slider.doubleValue)
+                        return
+                    }
+                }
+            }
+        }
+    }
+}
+
+private final class EQNativeVerticalNSSlider: NSSlider {
+    var isUserDragging: Bool = false
+    private let blueFillLayer = CALayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        isVertical = true
+        sliderType = .linear
+        numberOfTickMarks = 0
+        isContinuous = true
+        controlSize = .small
+        appearance = NSAppearance(named: .darkAqua)
+        trackFillColor = NSColor(srgbRed: 0.0, green: 0.46, blue: 1.0, alpha: 1.0)
+        if #available(macOS 26.0, *) {
+            tintProminence = .primary
+        }
+        wantsLayer = true
+        blueFillLayer.backgroundColor = NSColor(srgbRed: 0.0, green: 0.42, blue: 1.0, alpha: 1.0).cgColor
+        blueFillLayer.zPosition = -1
+        blueFillLayer.actions = [
+            "position": NSNull(),
+            "bounds": NSNull(),
+            "frame": NSNull(),
+            "hidden": NSNull(),
+            "cornerRadius": NSNull()
+        ]
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func layout() {
+        super.layout()
+        updateBlueFillLayer()
+    }
+
+    func updateBlueFillLayer() {
+        guard let rootLayer = layer, let sliderCell = cell as? NSSliderCell else { return }
+        if blueFillLayer.superlayer == nil {
+            rootLayer.insertSublayer(blueFillLayer, at: 0)
+        }
+        let bar = sliderCell.barRect(flipped: isFlipped)
+        let knob = sliderCell.knobRect(flipped: isFlipped)
+        let span = max(maxValue - minValue, 0.0001)
+        let frac = CGFloat(min(max((doubleValue - minValue) / span, 0), 1))
+        let trackW: CGFloat = 4.0
+        let x = bar.midX - trackW * 0.5
+        // Compute thumb center directly from `doubleValue` instead of stale `knobRect.midY`
+        // so programmatic resets snap the blue fill in 0ms lockstep with the native thumb.
+        let knobH = max(knob.height, 18.0)
+        let travelMinY = bar.minY + knobH * 0.5
+        let travelMaxY = max(bar.maxY - knobH * 0.5, travelMinY)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        blueFillLayer.removeAllAnimations()
+        if frac <= 0.005 || bar.height <= 0 {
+            blueFillLayer.isHidden = true
+        } else {
+            let fillRect: CGRect
+            if isFlipped {
+                let topY = travelMaxY - frac * (travelMaxY - travelMinY)
+                fillRect = CGRect(x: x, y: topY, width: trackW, height: max(bar.maxY - topY, 0))
+            } else {
+                let topY = travelMinY + frac * (travelMaxY - travelMinY)
+                fillRect = CGRect(x: x, y: bar.minY, width: trackW, height: max(topY - bar.minY, 0))
+            }
+            blueFillLayer.isHidden = false
+            blueFillLayer.frame = fillRect
+            blueFillLayer.cornerRadius = trackW * 0.5
+        }
+        CATransaction.commit()
     }
 }
 
@@ -2750,7 +3306,7 @@ private struct EQCurveShape: Shape {
 }
 
 /// 1:1 Apple AirPods EQ slider handle:
-/// - Resting ("Slider not pressed"): crisp 13pt solid dot matching the curve height color with #111111 cutout border
+/// - Resting ("Slider not pressed"): crisp solid dot matching the curve height color with #111111 cutout border
 /// - Pressed ("When the slider is pressed it turns to a liquid glass slider"): morphs into Apple's actual
 ///   native macOS 26/27 Liquid Glass optical lens (`NSGlassEffectView`, `.clear` style) that refracts the live
 ///   waveform and EQ curve underneath in real time.
@@ -2758,16 +3314,29 @@ private struct EQBandHandleThumb: View {
     let color: Color
     let isPressed: Bool
     let isHovered: Bool
+    var isCompact: Bool = false
+
+    private var dotDiameter: CGFloat {
+        isCompact ? 9.5 : 13
+    }
+
+    private var borderWidth: CGFloat {
+        isCompact ? 1.8 : 2.2
+    }
+
+    private var glassDiameter: CGFloat {
+        isCompact ? 22 : 26
+    }
 
     var body: some View {
         ZStack {
             // Resting solid colored dot
             Circle()
                 .fill(color)
-                .frame(width: 13, height: 13)
+                .frame(width: dotDiameter, height: dotDiameter)
                 .overlay(
                     Circle()
-                        .stroke(AudioMixerPalette.eqCardCharcoal, lineWidth: 2.2)
+                        .stroke(AudioMixerPalette.eqCardCharcoal, lineWidth: borderWidth)
                 )
                 .scaleEffect(isPressed ? 0.72 : (isHovered ? 1.12 : 1.0))
                 .opacity(isPressed ? 0.0 : 1.0)
@@ -2775,7 +3344,7 @@ private struct EQBandHandleThumb: View {
             // Actual native macOS 26/27 Liquid Glass slider thumb (only mounted while pressed so idle cost is zero)
             if isPressed {
                 NativeLiquidGlassCircleView()
-                    .frame(width: 26, height: 26)
+                    .frame(width: glassDiameter, height: glassDiameter)
                     .transition(.scale(scale: 0.84).combined(with: .opacity))
             }
         }

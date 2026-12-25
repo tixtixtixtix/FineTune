@@ -69,7 +69,7 @@ struct AudioControlSettingsPane: View {
                     )
                     DropletSettingsPageLink(
                         "Equalizer & Boost",
-                        subtitle: "Configure 200% soft-limited boost and 3-band EQ defaults",
+                        subtitle: "Configure 200% boost, 3-band or 10-band EQ, and appearance",
                         page: AudioControlSettingsPageID.equalizerBoost,
                         icon: DropletSettingsIconLoader.image(named: "EqualizerBoost")
                     )
@@ -722,14 +722,55 @@ struct EqualizerBoostSettingsPage: View {
             }
 
             DropletSettingsSection {
-                settingsSectionHeader("3-Band Equalizer defaults")
+                settingsSectionHeader("Equalizer")
             } content: {
                 DropletSettingsCard {
+                    DropletToggleRow(
+                        title: "Advanced mode",
+                        subtitle: "Use 10 frequency bands (32 Hz–16 kHz) instead of basic LOW, MID, and HIGH bands.",
+                        isOn: Binding(
+                            get: { engine.equalizerMode == .advanced },
+                            set: { isAdvanced in
+                                withAnimation(DroppyAnimation.state) {
+                                    engine.equalizerMode = isAdvanced ? .advanced : .basic
+                                }
+                            }
+                        )
+                    )
+
+                    DropletControlRow(
+                        title: "Appearance",
+                        infoTip: "Choose between native vertical Liquid Glass sliders or the interactive live spectrum waveform."
+                    ) {
+                        HStack(spacing: 8) {
+                            EqualizerAppearancePickerTile(
+                                appearance: .slider,
+                                mode: engine.equalizerMode,
+                                isSelected: engine.equalizerAppearance == .slider,
+                                onSelect: {
+                                    withAnimation(DroppyAnimation.state) {
+                                        engine.equalizerAppearance = .slider
+                                    }
+                                }
+                            )
+                            EqualizerAppearancePickerTile(
+                                appearance: .liveWaveform,
+                                mode: engine.equalizerMode,
+                                isSelected: engine.equalizerAppearance == .liveWaveform,
+                                onSelect: {
+                                    withAnimation(DroppyAnimation.state) {
+                                        engine.equalizerAppearance = .liveWaveform
+                                    }
+                                }
+                            )
+                        }
+                    }
+
                     settingsUnifiedPickerRow(
                         title: "Default EQ preset",
                         subtitle: "Applied automatically to newly detected audio apps and available to apply to all running apps.",
                         options: DropletAudioEngine.EQPreset.allCases,
-                        groupPosition: .top,
+                        groupPosition: .middle,
                         isSelected: { $0 == engine.defaultEQPreset },
                         action: { preset in
                             engine.defaultEQPreset = preset
@@ -745,7 +786,7 @@ struct EqualizerBoostSettingsPage: View {
 
                     DropletControlRow(
                         title: "Apply preset to active apps",
-                        infoTip: "Immediately updates LOW, MID, and HIGH bands for all running audio apps."
+                        infoTip: "Immediately updates equalizer bands for all running audio apps."
                     ) {
                         Button("Apply \(engine.defaultEQPreset.rawValue)") {
                             engine.applyDefaultPresetToAllApps(engine.defaultEQPreset)
@@ -753,7 +794,7 @@ struct EqualizerBoostSettingsPage: View {
                         .controlSize(.small)
                     }
 
-                    if !engine.masterEQ.isFlat {
+                    if !engine.masterEQ.isFlat(for: engine.equalizerMode) {
                         DropletControlRow(
                             title: "Master Equalizer",
                             infoTip: "Master EQ applies across all audio apps at once. Right-click your output device in the notch or Command Center to adjust."
@@ -805,6 +846,7 @@ struct EqualizerBoostSettingsPage: View {
 
                     LiveWaveformSettingsPreviewCard(
                         engine: engine,
+                        mode: engine.equalizerMode,
                         selectedApp: selectedPreviewApp
                     )
 
@@ -917,9 +959,188 @@ struct EqualizerBoostSettingsPage: View {
     }
 }
 
+/// Visual picker tile matching Droppy's native `PickerTile` (`100x48`, `6pt` continuous corners,
+/// `3pt` accent selection ring with `3.5pt` outer pad) for choosing Equalizer appearance
+/// (`Slider` vs `Live waveform`), reflecting the active Basic (3-band) or Advanced (10-band) mode.
+private struct EqualizerAppearancePickerTile: View {
+    let appearance: DropletEQAppearance
+    let mode: DropletEQMode
+    let isSelected: Bool
+    let onSelect: () -> Void
+
+    private static let tileWidth: CGFloat = 100
+    private static let tileHeight: CGFloat = 48
+    private static let cornerRadius: CGFloat = 6
+    private static let ringPad: CGFloat = 3.5
+    private static let cardCharcoal = Color(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0)
+    private static let sliderBlue = Color(red: 0.05, green: 0.48, blue: 1.0)
+    private static let eqOrange  = Color(red: 253.0 / 255.0, green: 179.0 / 255.0, blue:  76.0 / 255.0)
+    private static let eqYellow  = Color(red: 234.0 / 255.0, green: 255.0 / 255.0, blue: 100.0 / 255.0)
+    private static let eqMint    = Color(red:  39.0 / 255.0, green: 249.0 / 255.0, blue: 153.0 / 255.0)
+    private static let eqCyan    = Color(red: 106.0 / 255.0, green: 249.0 / 255.0, blue: 255.0 / 255.0)
+    private static let eqBlueLow = Color(red:   0.0 / 255.0, green: 178.0 / 255.0, blue: 255.0 / 255.0)
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+
+        Button(action: onSelect) {
+            VStack(spacing: 3) {
+                thumbnail
+                    .frame(width: Self.tileWidth, height: Self.tileHeight)
+                    .clipShape(shape)
+                    .padding(Self.ringPad)
+                    .overlay {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: Self.cornerRadius + Self.ringPad, style: .continuous)
+                                .strokeBorder(Color.accentColor, lineWidth: 3)
+                        }
+                    }
+
+                Text(verbatim: appearance.title)
+                    .font(.subheadline)
+                    .fontWeight(isSelected ? .semibold : .regular)
+                    .foregroundStyle(isSelected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+                    .frame(width: Self.tileWidth + Self.ringPad * 2)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(appearance.title) equalizer appearance")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var thumbnail: some View {
+        ZStack {
+            Self.cardCharcoal
+
+            switch appearance {
+            case .slider:
+                let count = mode == .advanced ? 10 : 3
+                let thumbLevels: [CGFloat] = mode == .advanced
+                    ? [0.62, 0.56, 0.50, 0.44, 0.48, 0.55, 0.60, 0.52, 0.56, 0.50]
+                    : [0.58, 0.46, 0.54]
+                Canvas { ctx, size in
+                    let insetX: CGFloat = mode == .advanced ? 10 : 22
+                    let spanX = max(size.width - insetX * 2, 1)
+                    let topY: CGFloat = 8
+                    let bottomY: CGFloat = size.height - 8
+                    let trackHeight = bottomY - topY
+                    let trackWidth: CGFloat = mode == .advanced ? 1.8 : 2.2
+                    let thumbW: CGFloat = mode == .advanced ? 4.4 : 6.0
+                    let thumbH: CGFloat = mode == .advanced ? 7.6 : 9.6
+
+                    for i in 0..<count {
+                        let frac = count > 1 ? CGFloat(i) / CGFloat(count - 1) : 0.5
+                        let x = insetX + spanX * frac
+                        let level = thumbLevels[i]
+                        let thumbY = bottomY - level * trackHeight
+
+                        let bgRect = CGRect(x: x - trackWidth * 0.5, y: topY, width: trackWidth, height: trackHeight)
+                        ctx.fill(Path(roundedRect: bgRect, cornerRadius: trackWidth * 0.5), with: .color(.white.opacity(0.22)))
+
+                        let fillRect = CGRect(x: x - trackWidth * 0.5, y: thumbY, width: trackWidth, height: max(bottomY - thumbY, 0))
+                        ctx.fill(Path(roundedRect: fillRect, cornerRadius: trackWidth * 0.5), with: .color(Self.sliderBlue))
+
+                        let thumbRect = CGRect(x: x - thumbW * 0.5, y: thumbY - thumbH * 0.5, width: thumbW, height: thumbH)
+                        ctx.fill(Path(roundedRect: thumbRect, cornerRadius: thumbW * 0.5), with: .color(.white))
+                    }
+                }
+
+            case .liveWaveform:
+                Canvas { ctx, size in
+                    let midY = size.height * 0.5
+                    let bars: [CGFloat] = [
+                        0.72, 0.88, 0.68, 0.52, 0.36, 0.44, 0.60, 0.48, 0.32, 0.54,
+                        0.76, 0.66, 0.46, 0.38, 0.56, 0.64, 0.42, 0.30, 0.46, 0.34,
+                        0.28, 0.40, 0.30, 0.22
+                    ]
+                    let insetX: CGFloat = 8
+                    let spanX = size.width - insetX * 2
+                    let step = spanX / CGFloat(bars.count)
+                    let barW = max(step * 0.52, 1.5)
+                    let maxH = size.height - 12
+
+                    var barPath = Path()
+                    for (idx, amp) in bars.enumerated() {
+                        let x = insetX + CGFloat(idx) * step
+                        let h = max(3, amp * maxH)
+                        barPath.addRoundedRect(
+                            in: CGRect(x: x, y: midY - h * 0.5, width: barW, height: h),
+                            cornerSize: CGSize(width: barW * 0.5, height: barW * 0.5)
+                        )
+                    }
+                    let waveGrad = Gradient(stops: [
+                        .init(color: Self.eqOrange, location: 0.0),
+                        .init(color: Self.eqYellow, location: 0.15),
+                        .init(color: Self.eqMint, location: 0.30),
+                        .init(color: Self.eqBlueLow, location: 0.50),
+                        .init(color: Self.eqMint, location: 0.70),
+                        .init(color: Self.eqYellow, location: 0.85),
+                        .init(color: Self.eqOrange, location: 1.0)
+                    ])
+                    ctx.fill(
+                        barPath,
+                        with: .linearGradient(waveGrad, startPoint: CGPoint(x: 0, y: 6), endPoint: CGPoint(x: 0, y: size.height - 6))
+                    )
+
+                    let pts: [CGPoint] = mode == .advanced
+                        ? [
+                            CGPoint(x: 10, y: 12), CGPoint(x: 19, y: 12), CGPoint(x: 28, y: 16),
+                            CGPoint(x: 37, y: 27), CGPoint(x: 46, y: 36), CGPoint(x: 55, y: 36),
+                            CGPoint(x: 64, y: 30), CGPoint(x: 73, y: 24), CGPoint(x: 82, y: 22),
+                            CGPoint(x: 90, y: 22)
+                        ]
+                        : [
+                            CGPoint(x: 22, y: 26), CGPoint(x: 50, y: 18), CGPoint(x: 78, y: 25)
+                        ]
+
+                    var curve = Path()
+                    curve.move(to: CGPoint(x: 5, y: pts[0].y))
+                    curve.addLine(to: pts[0])
+                    for i in 0..<(pts.count - 1) {
+                        let p0 = pts[i]
+                        let p1 = pts[i + 1]
+                        let mx = (p0.x + p1.x) * 0.5
+                        curve.addCurve(to: p1, control1: CGPoint(x: mx, y: p0.y), control2: CGPoint(x: mx, y: p1.y))
+                    }
+                    curve.addLine(to: CGPoint(x: size.width - 5, y: pts.last!.y))
+
+                    ctx.stroke(curve, with: .color(Self.cardCharcoal.opacity(0.9)), style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round))
+                    let curveGrad = Gradient(stops: [
+                        .init(color: Self.eqOrange, location: 0.0),
+                        .init(color: Self.eqYellow, location: 0.25),
+                        .init(color: Self.eqMint, location: 0.50),
+                        .init(color: Self.eqCyan, location: 0.75),
+                        .init(color: Self.eqBlueLow, location: 1.0)
+                    ])
+                    ctx.stroke(
+                        curve,
+                        with: .linearGradient(curveGrad, startPoint: CGPoint(x: 0, y: 10), endPoint: CGPoint(x: 0, y: size.height - 10)),
+                        style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
+                    )
+
+                    let dotR: CGFloat = mode == .advanced ? 2.1 : 3.2
+                    for p in pts {
+                        let dotRect = CGRect(x: p.x - dotR, y: p.y - dotR, width: dotR * 2, height: dotR * 2)
+                        ctx.fill(Path(ellipseIn: dotRect.insetBy(dx: -0.9, dy: -0.9)), with: .color(Self.cardCharcoal))
+                        let t = min(max((p.y - 10) / (size.height - 20), 0), 1)
+                        let dotColor: Color = t < 0.25 ? Self.eqOrange : (t < 0.45 ? Self.eqYellow : (t < 0.65 ? Self.eqMint : Self.eqCyan))
+                        ctx.fill(Path(ellipseIn: dotRect), with: .color(dotColor))
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Live 60fps 52-bar AirPods-style EQ waveform preview card inside Settings for testing sensitivity in real time.
 private struct LiveWaveformSettingsPreviewCard: View {
     let engine: DropletAudioEngine
+    let mode: DropletEQMode
     let selectedApp: DropletAudioApp?
 
     private static let cardCharcoal = Color(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0)
@@ -991,20 +1212,36 @@ private struct LiveWaveformSettingsPreviewCard: View {
                     .padding(.top, 26)
                 }
 
-                // Band labels aligned with the 3 vertical dashed guides (matching notch EQ 1:1)
+                // Band labels aligned with the vertical dashed guides (matching notch EQ 1:1)
                 GeometryReader { geo in
                     let w = max(geo.size.width, 1)
-                    ZStack {
-                        Text("LOW")
-                            .position(x: 0.20 * w, y: geo.size.height * 0.5)
-                        Text("MID")
-                            .position(x: 0.50 * w, y: geo.size.height * 0.5)
-                        Text("HIGH")
-                            .position(x: 0.80 * w, y: geo.size.height * 0.5)
+                    if mode == .advanced {
+                        let labels = DropletThreeBandEQ.isoFrequencyLabels
+                        let insetX: CGFloat = 18
+                        let spanX = max(w - insetX * 2, 1)
+                        ZStack {
+                            ForEach(0..<labels.count, id: \.self) { idx in
+                                let x = insetX + spanX * (CGFloat(idx) / CGFloat(labels.count - 1))
+                                Text(labels[idx])
+                                    .position(x: x, y: geo.size.height * 0.5)
+                            }
+                        }
+                        .font(.system(size: 9.5, weight: .medium))
+                        .tracking(0.1)
+                        .foregroundStyle(.white.opacity(0.38))
+                    } else {
+                        ZStack {
+                            Text("LOW")
+                                .position(x: 0.20 * w, y: geo.size.height * 0.5)
+                            Text("MID")
+                                .position(x: 0.50 * w, y: geo.size.height * 0.5)
+                            Text("HIGH")
+                                .position(x: 0.80 * w, y: geo.size.height * 0.5)
+                        }
+                        .font(.system(size: 10, weight: .medium))
+                        .tracking(0.6)
+                        .foregroundStyle(.white.opacity(0.38))
                     }
-                    .font(.system(size: 10, weight: .medium))
-                    .tracking(0.6)
-                    .foregroundStyle(.white.opacity(0.38))
                 }
                 .frame(height: 16)
                 .padding(.bottom, 8)
@@ -1062,25 +1299,37 @@ private struct LiveWaveformSettingsPreviewCard: View {
     private func drawBackdrop(in ctx: inout GraphicsContext, size: CGSize) {
         let w = size.width
         let h = size.height
-        let lowX = 0.20 * w
-        let midX = 0.50 * w
-        let highX = 0.80 * w
-
-        let zoneLeft = (lowX + midX) * 0.5
-        let zoneRight = (midX + highX) * 0.5
-        ctx.fill(
-            Path(CGRect(x: zoneLeft, y: 0, width: zoneRight - zoneLeft, height: h)),
-            with: .linearGradient(
-                Self.midZoneGradient,
-                startPoint: CGPoint(x: midX, y: 0),
-                endPoint: CGPoint(x: midX, y: h)
-            )
-        )
 
         var dashed = Path()
-        for x in [lowX, midX, highX] {
-            dashed.move(to: CGPoint(x: x, y: 2))
-            dashed.addLine(to: CGPoint(x: x, y: h - 2))
+        if mode == .advanced {
+            let insetX: CGFloat = 18
+            let spanX = max(w - insetX * 2, 1)
+            let count = DropletThreeBandEQ.bandCount
+            for idx in 0..<count {
+                let x = insetX + spanX * (CGFloat(idx) / CGFloat(count - 1))
+                dashed.move(to: CGPoint(x: x, y: 2))
+                dashed.addLine(to: CGPoint(x: x, y: h - 2))
+            }
+        } else {
+            let lowX = 0.20 * w
+            let midX = 0.50 * w
+            let highX = 0.80 * w
+
+            let zoneLeft = (lowX + midX) * 0.5
+            let zoneRight = (midX + highX) * 0.5
+            ctx.fill(
+                Path(CGRect(x: zoneLeft, y: 0, width: zoneRight - zoneLeft, height: h)),
+                with: .linearGradient(
+                    Self.midZoneGradient,
+                    startPoint: CGPoint(x: midX, y: 0),
+                    endPoint: CGPoint(x: midX, y: h)
+                )
+            )
+
+            for x in [lowX, midX, highX] {
+                dashed.move(to: CGPoint(x: x, y: 2))
+                dashed.addLine(to: CGPoint(x: x, y: h - 2))
+            }
         }
         ctx.stroke(
             dashed,

@@ -198,7 +198,7 @@ public final class AdvancedAudioControlDroplet: NSObject, ObservableObject, Drop
     func openExpandedMixer(triggersHaptic: Bool = true) {
         guard let host else { return }
         engine.refreshAudioApps()
-        if let eqTarget = engine.selectedEQTarget {
+        if let eqTarget = engine.selectedEQTarget, engine.equalizerAppearance == .liveWaveform {
             engine.ensureSpectrumTaps(for: eqTarget)
         }
         let req = ExpandedSurfacePresentationRequest(
@@ -446,7 +446,7 @@ extension AdvancedAudioControlDroplet: SettingsPaneProviding, SettingsPagesProvi
         [
             SettingsSearchEntry(title: "Output & input per app", keywords: ["routing", "app", "speakers", "headphones", "microphone", "mic", "input", "global master"]),
             SettingsSearchEntry(title: "Preferred devices", keywords: ["priority", "automatic", "output order", "input order", "switch"]),
-            SettingsSearchEntry(title: "Equalizer & Boost", keywords: ["eq", "boost", "200%", "limiter", "low", "mid", "high", "waveform", "sensitivity", "shortcut", "focused"]),
+            SettingsSearchEntry(title: "Equalizer & Boost", keywords: ["eq", "boost", "200%", "limiter", "low", "mid", "high", "10-band", "advanced", "basic", "simple", "appearance", "slider", "sliders", "frequency", "waveform", "sensitivity", "shortcut", "focused"]),
             SettingsSearchEntry(title: "Live Activity", keywords: ["live activity", "notch", "compact", "expanded", "mute", "mic", "boost", "hud", "indicator"]),
             SettingsSearchEntry(title: "Animation speed", keywords: ["speed", "smooth", "turtle", "human", "cheetah", "eagle", "slider", "bars"])
         ]
@@ -548,10 +548,13 @@ extension AdvancedAudioControlDroplet: MCPToolProviding {
                     }
                 }() as Any,
                 "eqAppPID": engine.selectedEQAppID.map(Int.init) as Any,
+                "equalizerMode": engine.equalizerMode.rawValue,
+                "equalizerAppearance": engine.equalizerAppearance.rawValue,
                 "masterEQ": [
                     "lowDB": engine.masterEQ.lowDB,
                     "midDB": engine.masterEQ.midDB,
-                    "highDB": engine.masterEQ.highDB
+                    "highDB": engine.masterEQ.highDB,
+                    "bandsDB": engine.masterEQ.bandsDB
                 ],
                 "globalMuted": engine.isGlobalMuted,
                 "micMuted": engine.isMicMuted,
