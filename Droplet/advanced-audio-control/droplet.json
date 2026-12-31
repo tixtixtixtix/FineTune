@@ -1,20 +1,21 @@
 {
   "id": "advanced-audio-control",
   "name": "Advanced Audio Control",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "summary": "Per-app routing, 200% boost, 3-band EQ & device priority",
   "description": "Advanced Audio Control brings per-application volume sliders, output routing, 200% soft-limited boost mode, and an inline 3-band equalizer right into your notch.\n\nPowered by a CoreAudio process tap engine forked from FineTune, enhanced with automatic Preferred Devices output and input prioritization in Settings.",
   "category": "Media",
   "kit": {
     "abi": 1,
-    "minAPI": "1.30.0"
+    "minAPI": "1.35.0"
   },
-  "minAppVersion": "15.3.0",
+  "minAppVersion": "16.3.0",
   "minMacOS": "14.0",
   "capabilities": [
     "shelf-read",
     "shelf-write",
     "expanded-surface",
+    "command-center",
     "global-shortcuts",
     "hud"
   ],
@@ -22,6 +23,7 @@
     "shelf-read": "Reads shelf state so live audio spectrum updates pause and inline EQ auto-closes when the notch collapses.",
     "shelf-write": "Updates widget height dynamically as apps start or stop playing audio.",
     "expanded-surface": "Opens the full Advanced Audio Control mixer that grows dynamically with all active apps and inline 3-band EQ.",
+    "command-center": "Contributes native Command Center audio mixer tiles with separate Apps, Output, and Source tabs.",
     "global-shortcuts": "Registers global shortcuts to open Advanced Audio Control, toggle Global Mute, toggle Microphone Mute, toggle 200% Boost Mode, and adjust the focused app's volume.",
     "hud": "Shows compact or expanded notch feedback when toggling Audio Mute, Microphone Mute, Boost Mode, or Global Master output."
   },

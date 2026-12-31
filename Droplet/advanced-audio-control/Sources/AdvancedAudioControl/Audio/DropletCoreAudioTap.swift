@@ -43,6 +43,7 @@ private final class DropletTapRenderState: @unchecked Sendable {
     static let barCount: Int = DropletThreeBandEQ.spectrumBarCount
 
     let eqProcessor: DropletBiquadEQProcessor
+    let autoEQProcessor: DropletAutoEQProcessor
 
     // Control -> RT wait-free parameter snapshot (locked only for tiny scalar copies; RT uses trylock)
     private var paramLock = os_unfair_lock_s()
@@ -114,6 +115,7 @@ private final class DropletTapRenderState: @unchecked Sendable {
     init(sampleRate: Double = 48_000) {
         self.sampleRate = sampleRate
         self.eqProcessor = DropletBiquadEQProcessor(sampleRate: sampleRate)
+        self.autoEQProcessor = DropletAutoEQProcessor(sampleRate: sampleRate)
         self.fftSetup = vDSP_create_fftsetup(Self.log2n, FFTRadix(kFFTRadix2))
 
         self.publishedBandLevels = .allocate(capacity: Self.barCount)
@@ -308,6 +310,7 @@ private final class DropletTapRenderState: @unchecked Sendable {
         let validRate = rate > 8_000 ? rate : 48_000
         sampleRate = validRate
         eqProcessor.updateSampleRate(validRate)
+        autoEQProcessor.updateSampleRate(validRate)
         recomputeLogBinsAndCadence(for: validRate)
 
         let ramp = Float(1.0 - exp(-1.0 / max(validRate * 0.015, 1.0)))
@@ -807,10 +810,14 @@ private final class DropletTapRenderState: @unchecked Sendable {
 
             endGain = current
 
-            // Real-time stereo biquad EQ on primary stereo interleaved stream
-            let didRunEQ = (outChannels == 2 && outIdx == 0)
+            // Real-time stereo AutoEQ + biquad EQ on primary stereo interleaved stream
+            let didRunAutoEQ = (outChannels == 2 && outIdx == 0)
+                ? autoEQProcessor.processInterleavedStereo(dst, frameCount: frameCount)
+                : false
+            let didRunGraphicEQ = (outChannels == 2 && outIdx == 0)
                 ? eqProcessor.processInterleavedStereo(dst, frameCount: frameCount)
                 : false
+            let didRunEQ = didRunAutoEQ || didRunGraphicEQ
 
             // Soft-knee limiter protects against harsh digital clipping ONLY when Boost Mode (>100%)
             // or non-flat EQ is active; at unity/attenuated flat-EQ, bypass completely so loud masters
@@ -1712,6 +1719,10 @@ final class DropletCoreAudioTap {
 
     func updateEQ(_ eq: DropletThreeBandEQ, mode: DropletEQMode = .basic) {
         renderState.eqProcessor.updateEQ(eq, mode: mode)
+    }
+
+    func updateAutoEQ(profile: DropletAutoEQProfile?, preampEnabled: Bool) {
+        renderState.autoEQProcessor.updateProfile(profile, preampEnabled: preampEnabled)
     }
 
     func updateWaveformSensitivity(_ config: DropletWaveformSensitivityConfig) {

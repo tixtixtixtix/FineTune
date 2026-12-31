@@ -335,6 +335,77 @@ extension AdvancedAudioControlDroplet: ShelfWidgetCompositionProviding {
     public func makeWidgetSettingsPopover(_ id: ShelfWidgetID) -> AnyView? { nil }
 }
 
+// MARK: - Native Command Center Tile (DroppyKit 1.35.0)
+
+extension AdvancedAudioControlDroplet: CommandCenterTileProviding {
+    private static let appsTileID = DropletCommandCenterTileID("audio-apps-tile")
+    private static let mixerTileID = DropletCommandCenterTileID("audio-mixer-tile")
+    private static let eqTileID = DropletCommandCenterTileID("audio-eq-tile")
+
+    public var commandCenterTiles: [DropletCommandCenterTileDescriptor] {
+        [
+            DropletCommandCenterTileDescriptor(
+                id: Self.appsTileID,
+                title: "App Volumes",
+                subtitle: "Per-app audio levels & routing",
+                systemImage: "waveform",
+                supportedSizes: [.large, .hero],
+                defaultSize: .large,
+                supportsIslandCompact: false,
+                supportsDetailPopover: false
+            ),
+            DropletCommandCenterTileDescriptor(
+                id: Self.mixerTileID,
+                title: "Audio Devices",
+                subtitle: "Output & Source switching",
+                systemImage: "speaker.wave.2.fill",
+                supportedSizes: [.large, .hero],
+                defaultSize: .large,
+                supportsIslandCompact: false,
+                supportsDetailPopover: false
+            ),
+            DropletCommandCenterTileDescriptor(
+                id: Self.eqTileID,
+                title: "Equalizer",
+                subtitle: "Master & App EQ",
+                systemImage: "slider.vertical.3",
+                supportedSizes: [.large, .hero],
+                defaultSize: .large,
+                supportsIslandCompact: false,
+                supportsDetailPopover: false
+            )
+        ]
+    }
+
+    public func makeCommandCenterTileView(
+        _ tileID: DropletCommandCenterTileID,
+        context: DropletCommandCenterTileContext
+    ) -> AnyView {
+        if tileID == Self.appsTileID {
+            return scopedStorage(
+                AudioControlAppsTileView(
+                    engine: engine,
+                    context: context
+                )
+            )
+        }
+        if tileID == Self.eqTileID {
+            return scopedStorage(
+                AudioControlEqualizerTileView(
+                    engine: engine,
+                    context: context
+                )
+            )
+        }
+        return scopedStorage(
+            AudioControlCommandCenterTileView(
+                engine: engine,
+                context: context
+            )
+        )
+    }
+}
+
 // MARK: - Expanded Surface (Notch-Wrapped Controls + Full Auto-Growing Mixer)
 
 extension AdvancedAudioControlDroplet: ExpandedSurfaceHosting, ExpandedSurfaceProviding {
@@ -443,12 +514,16 @@ extension AdvancedAudioControlDroplet: SettingsPaneProviding, SettingsPagesProvi
         switch id {
         case AudioControlSettingsPageID.preferredDevices:
             return scopedStorage(PreferredDevicesSettingsPage(engine: engine))
-        case AudioControlSettingsPageID.outputPerApp:
-            return scopedStorage(OutputPerAppSettingsPage(engine: engine))
         case AudioControlSettingsPageID.equalizerBoost:
             return scopedStorage(EqualizerBoostSettingsPage(engine: engine))
+        case AudioControlSettingsPageID.autoEQ:
+            return scopedStorage(AutoEQSettingsPage(engine: engine))
+        case AudioControlSettingsPageID.customEQPresets:
+            return scopedStorage(CustomEQPresetsSettingsPage(engine: engine))
         case AudioControlSettingsPageID.liveActivity:
             return scopedStorage(LiveActivitySettingsPage(engine: engine))
+        case AudioControlSettingsPageID.liveWaveform:
+            return scopedStorage(LiveWaveformSettingsPage(engine: engine))
         default:
             return nil
         }

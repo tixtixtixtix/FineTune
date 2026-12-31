@@ -245,6 +245,7 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
     public var midDB: Double
     public var highDB: Double
     public var bandsDB: [Double]
+    public var preampDB: Double
     public var isEnabled: Bool
 
     public static let flat = DropletThreeBandEQ(lowDB: 0, midDB: 0, highDB: 0, isEnabled: true)
@@ -254,15 +255,16 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         abs(lowDB) < 0.05
             && abs(midDB) < 0.05
             && abs(highDB) < 0.05
+            && abs(preampDB) < 0.05
             && bandsDB.allSatisfy { abs($0) < 0.05 }
     }
 
     public func isFlat(for mode: DropletEQMode) -> Bool {
         switch mode {
         case .basic:
-            return abs(lowDB) < 0.05 && abs(midDB) < 0.05 && abs(highDB) < 0.05
+            return abs(lowDB) < 0.05 && abs(midDB) < 0.05 && abs(highDB) < 0.05 && abs(preampDB) < 0.05
         case .advanced:
-            return bandsDB.allSatisfy { abs($0) < 0.05 }
+            return abs(preampDB) < 0.05 && bandsDB.allSatisfy { abs($0) < 0.05 }
         }
     }
 
@@ -284,6 +286,7 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         midDB: Double = 0,
         highDB: Double = 0,
         bandsDB: [Double]? = nil,
+        preampDB: Double = 0,
         isEnabled: Bool = true
     ) {
         let clampedLow = Self.clamp(lowDB)
@@ -297,15 +300,16 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         } else {
             self.bandsDB = Self.projectedTenBands(low: clampedLow, mid: clampedMid, high: clampedHigh)
         }
+        self.preampDB = Self.clamp(preampDB)
         self.isEnabled = isEnabled
     }
 
-    public init(bandsDB: [Double], isEnabled: Bool = true) {
+    public init(bandsDB: [Double], preampDB: Double = 0, isEnabled: Bool = true) {
         let normalized = Self.normalizedTenBands(bandsDB)
-        self.init(alreadyNormalizedBands: normalized, isEnabled: isEnabled)
+        self.init(alreadyNormalizedBands: normalized, preampDB: preampDB, isEnabled: isEnabled)
     }
 
-    private init(alreadyNormalizedBands normalized: [Double], isEnabled: Bool) {
+    private init(alreadyNormalizedBands normalized: [Double], preampDB: Double = 0, isEnabled: Bool) {
         let low = Self.clamp((normalized[0] + normalized[1] + normalized[2]) / 3.0)
         let mid = Self.clamp((normalized[3] + normalized[4] + normalized[5] + normalized[6]) / 4.0)
         let high = Self.clamp((normalized[7] + normalized[8] + normalized[9]) / 3.0)
@@ -313,6 +317,7 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         self.midDB = mid
         self.highDB = high
         self.bandsDB = normalized
+        self.preampDB = Self.clamp(preampDB)
         self.isEnabled = isEnabled
     }
 
@@ -321,12 +326,14 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         clampedMid: Double,
         clampedHigh: Double,
         alreadyNormalizedBands: [Double],
+        preampDB: Double = 0,
         isEnabled: Bool
     ) {
         self.lowDB = clampedLow
         self.midDB = clampedMid
         self.highDB = clampedHigh
         self.bandsDB = alreadyNormalizedBands
+        self.preampDB = Self.clamp(preampDB)
         self.isEnabled = isEnabled
     }
 
@@ -335,6 +342,7 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         case midDB
         case highDB
         case bandsDB
+        case preampDB
         case isEnabled
     }
 
@@ -343,6 +351,7 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         let low = try c.decodeIfPresent(Double.self, forKey: .lowDB) ?? 0
         let mid = try c.decodeIfPresent(Double.self, forKey: .midDB) ?? 0
         let high = try c.decodeIfPresent(Double.self, forKey: .highDB) ?? 0
+        let preamp = try c.decodeIfPresent(Double.self, forKey: .preampDB) ?? 0
         let enabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         let decodedBands = try c.decodeIfPresent([Double].self, forKey: .bandsDB)
         self.init(
@@ -350,6 +359,7 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
             midDB: mid,
             highDB: high,
             bandsDB: decodedBands,
+            preampDB: preamp,
             isEnabled: enabled
         )
     }
@@ -360,6 +370,7 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         try c.encode(midDB, forKey: .midDB)
         try c.encode(highDB, forKey: .highDB)
         try c.encode(bandsDB, forKey: .bandsDB)
+        try c.encode(preampDB, forKey: .preampDB)
         try c.encode(isEnabled, forKey: .isEnabled)
     }
 
@@ -448,6 +459,7 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
         let bEnabled = other.isEnabled && !other.isFlat(for: mode)
         if !aEnabled && !bEnabled { return .flat }
 
+        let totalPreamp = Self.clamp((aEnabled ? preampDB : 0) + (bEnabled ? other.preampDB : 0))
         switch mode {
         case .basic:
             let aLow = aEnabled ? lowDB : 0
@@ -460,6 +472,7 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
                 lowDB: Self.clamp(aLow + bLow),
                 midDB: Self.clamp(aMid + bMid),
                 highDB: Self.clamp(aHigh + bHigh),
+                preampDB: totalPreamp,
                 isEnabled: true
             )
 
@@ -469,7 +482,7 @@ public struct DropletThreeBandEQ: Codable, Equatable, Sendable {
             let merged = (0..<Self.bandCount).map { i in
                 Self.clamp(aBands[i] + bBands[i])
             }
-            return DropletThreeBandEQ(bandsDB: merged, isEnabled: true)
+            return DropletThreeBandEQ(bandsDB: merged, preampDB: totalPreamp, isEnabled: true)
         }
     }
 
