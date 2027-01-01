@@ -20,6 +20,9 @@ import AudioToolbox
 import Foundation
 import os
 
+// Control-plane trace only; never log from the IOProc.
+let dropletHALLog = Logger(subsystem: "AdvancedAudioControl", category: "HAL")
+
 // MARK: - Tap Mode
 
 /// Distinguishes passive read-only FFT monitoring (`.unmuted`, zero playback interception) from
@@ -1060,6 +1063,8 @@ private final class DropletTapHardwareSession: @unchecked Sendable {
     private var aggregateDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
     private var ioProcClientData: UnsafeMutableRawPointer?
+    private var ioStartAttempted = false
+    private var teardownFailure: OSStatus = noErr
 
     init(
         pid: pid_t,
@@ -1075,14 +1080,23 @@ private final class DropletTapHardwareSession: @unchecked Sendable {
         self.renderState = renderState
     }
 
+    private struct Handles: @unchecked Sendable {
+        let aggregate: AudioDeviceID
+        let proc: AudioDeviceIOProcID?
+        let clientData: UnsafeMutableRawPointer?
+        let tap: AudioObjectID
+        let stopIO: Bool
+    }
+
     deinit {
-        // Safety net: ensure CoreAudio handles can never leak even if dropped unexpectedly
-        let agg = aggregateDeviceID
-        let proc = ioProcID
-        let clientData = ioProcClientData
-        let tap = tapID
-        if agg != AudioDeviceID(kAudioObjectUnknown) || tap != AudioObjectID(kAudioObjectUnknown) {
-            Self.destroyHandles(agg: agg, proc: proc, clientData: clientData, tap: tap)
+        // No lifecycle work can still reference this session. Transfer the remaining
+        // handles, not self, to the HAL queue; deinit may be running on the main thread.
+        let handles = takeHandles()
+        if handles.aggregate != kAudioObjectUnknown || handles.tap != kAudioObjectUnknown {
+            let pid = self.pid
+            DropletCoreAudioTap.lifecycleQueue.async {
+                _ = Self.destroyHandles(handles, pid: pid, reason: "session released")
+            }
         }
     }
 
@@ -1135,7 +1149,7 @@ private final class DropletTapHardwareSession: @unchecked Sendable {
         return gen
     }
 
-    private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+    func isCurrentGeneration(_ gen: UInt64) -> Bool {
         os_unfair_lock_lock(&stateLock)
         let matches = (_generation == gen)
         os_unfair_lock_unlock(&stateLock)
@@ -1172,10 +1186,16 @@ private final class DropletTapHardwareSession: @unchecked Sendable {
             renderState.isForceSilenced = true
         }
 
-        // Tear down any prior hardware objects before rebuilding
-        performTeardownOnQueue()
+        let teardownStatus = performTeardownOnQueue(reason: "rebuild, generation \(gen)")
         guard isCurrentGeneration(gen) else { return nil }
+        guard teardownStatus == noErr else {
+            // A failed IOProc shutdown means this render state must not be reconfigured.
+            finishActivation(gen: gen, success: false)
+            return NSError(domain: NSOSStatusErrorDomain, code: Int(teardownStatus))
+        }
 
+        // Private aggregate devices don't persist across process launches; only their
+        // owning session destroys them. No name-based cleanup on engine activation.
         let isPassive = (mode == .passiveMonitor)
         let tapDescription = CATapDescription(stereoMixdownOfProcesses: processObjectIDs)
         tapDescription.uuid = UUID()
@@ -1252,8 +1272,10 @@ private final class DropletTapHardwareSession: @unchecked Sendable {
             return NSError(domain: NSOSStatusErrorDomain, code: Int(aggStatus))
         }
         aggregateDeviceID = createdAggID
+        dropletHALLog.debug("Created aggregate=\(createdAggID) tap=\(createdTapID) pid=\(self.pid) generation=\(gen) passive=\(isPassive)")
 
-        // Wait asynchronously on this background queue via CoreAudio property listener (zero MainActor stall)
+        // Wait on the lifecycle queue, not the main actor. The temporary listener
+        // only signals a semaphore and is removed before activation can proceed.
         let alive = waitUntilDeviceAlive(deviceID: createdAggID, timeout: 1.0, gen: gen)
         guard isCurrentGeneration(gen) else {
             performTeardownOnQueue()
@@ -1299,6 +1321,7 @@ private final class DropletTapHardwareSession: @unchecked Sendable {
             return nil
         }
 
+        ioStartAttempted = true
         let startStatus = AudioDeviceStart(createdAggID, procID)
         if startStatus != noErr {
             performTeardownOnQueue()
@@ -1306,45 +1329,65 @@ private final class DropletTapHardwareSession: @unchecked Sendable {
             return NSError(domain: NSOSStatusErrorDomain, code: Int(startStatus))
         }
 
+        dropletHALLog.debug("Started IO aggregate=\(createdAggID) pid=\(self.pid) generation=\(gen)")
         finishActivation(gen: gen, success: true)
         return nil
     }
 
     /// Runs exclusively on `DropletCoreAudioTap.lifecycleQueue`.
-    func performTeardownOnQueue() {
-        let agg = aggregateDeviceID
-        let proc = ioProcID
-        let clientData = ioProcClientData
-        let tap = tapID
-
-        ioProcID = nil
-        ioProcClientData = nil
-        aggregateDeviceID = AudioDeviceID(kAudioObjectUnknown)
-        tapID = AudioObjectID(kAudioObjectUnknown)
-        tapDescriptionStorage = nil
-
-        Self.destroyHandles(agg: agg, proc: proc, clientData: clientData, tap: tap)
+    @discardableResult
+    func performTeardownOnQueue(reason: String = "activation cancelled or failed") -> OSStatus {
+        let status = Self.destroyHandles(takeHandles(), pid: pid, reason: reason)
+        if status != noErr { teardownFailure = status }
+        return teardownFailure
     }
 
-    private static func destroyHandles(
-        agg: AudioDeviceID,
-        proc: AudioDeviceIOProcID?,
-        clientData: UnsafeMutableRawPointer?,
-        tap: AudioObjectID
-    ) {
-        if agg != AudioDeviceID(kAudioObjectUnknown) {
-            if let proc {
-                AudioDeviceStop(agg, proc)
-                AudioDeviceDestroyIOProcID(agg, proc)
+    private func takeHandles() -> Handles {
+        let handles = Handles(aggregate: aggregateDeviceID, proc: ioProcID,
+                              clientData: ioProcClientData, tap: tapID, stopIO: ioStartAttempted)
+        ioProcID = nil
+        ioProcClientData = nil
+        aggregateDeviceID = kAudioObjectUnknown
+        tapID = kAudioObjectUnknown
+        tapDescriptionStorage = nil
+        ioStartAttempted = false
+        return handles
+    }
+
+    private static func destroyHandles(_ handles: Handles, pid: pid_t, reason: String) -> OSStatus {
+        let agg = handles.aggregate
+        let tap = handles.tap
+        guard agg != kAudioObjectUnknown || tap != kAudioObjectUnknown else { return noErr }
+        dropletHALLog.debug("Teardown begin aggregate=\(agg) tap=\(tap) pid=\(pid) reason=\(reason, privacy: .public)")
+
+        var stop: OSStatus = noErr
+        var destroyProc: OSStatus = noErr
+        if let proc = handles.proc {
+            if handles.stopIO {
+                stop = AudioDeviceStop(agg, proc)
+                dropletHALLog.debug("Stop IO returned aggregate=\(agg) status=\(stop)")
             }
-            DropletTapRenderState.releaseDirectIOProcClientData(clientData)
-            AudioHardwareDestroyAggregateDevice(agg)
+            destroyProc = AudioDeviceDestroyIOProcID(agg, proc)
+            dropletHALLog.debug("Destroy IOProc returned aggregate=\(agg) status=\(destroyProc)")
+        }
+        if stop == noErr && destroyProc == noErr {
+            DropletTapRenderState.releaseDirectIOProcClientData(handles.clientData)
+        }
+        // If HAL failed to confirm shutdown, keep the callback's retain for process
+        // lifetime. Aggregate destruction is asynchronous and isn't a callback fence.
+        let destroyAggregate = agg == kAudioObjectUnknown ? noErr : AudioHardwareDestroyAggregateDevice(agg)
+        dropletHALLog.debug("Destroy aggregate returned aggregate=\(agg) status=\(destroyAggregate)")
+        var destroyTap: OSStatus = noErr
+        if #available(macOS 14.2, *), tap != kAudioObjectUnknown {
+            destroyTap = AudioHardwareDestroyProcessTap(tap)
+        }
+        let status = [stop, destroyProc, destroyAggregate, destroyTap].first { $0 != noErr } ?? noErr
+        if status != noErr {
+            dropletHALLog.error("Teardown failed aggregate=\(agg) tap=\(tap) stop=\(stop) destroyIOProc=\(destroyProc) destroyAggregate=\(destroyAggregate) destroyTap=\(destroyTap)")
         } else {
-            DropletTapRenderState.releaseDirectIOProcClientData(clientData)
+            dropletHALLog.debug("Teardown complete aggregate=\(agg) tap=\(tap)")
         }
-        if #available(macOS 14.2, *), tap != AudioObjectID(kAudioObjectUnknown) {
-            AudioHardwareDestroyProcessTap(tap)
-        }
+        return status
     }
 
     // MARK: - Background CoreAudio Property Helpers
@@ -1370,7 +1413,7 @@ private final class DropletTapHardwareSession: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         let listenerQueue = DispatchQueue.global(qos: .userInitiated)
-        let block: AudioObjectPropertyListenerBlock = { _, _ in
+        let block: @convention(block) (UInt32, UnsafePointer<AudioObjectPropertyAddress>) -> Void = { _, _ in
             semaphore.signal()
         }
         let added = AudioObjectAddPropertyListenerBlock(deviceID, &address, listenerQueue, block) == noErr
@@ -1596,7 +1639,7 @@ private final class DropletTapHardwareSession: @unchecked Sendable {
 
 @MainActor
 final class DropletCoreAudioTap {
-    private nonisolated static let lifecycleQueue = DispatchQueue(
+    nonisolated static let lifecycleQueue = DispatchQueue(
         label: "AdvancedAudioControl.TapLifecycle",
         qos: .userInitiated
     )
@@ -1667,49 +1710,6 @@ final class DropletCoreAudioTap {
         )
     }
 
-    /// Scans CoreAudio for any orphaned `AdvancedAudioControl-*` aggregate devices left behind
-    /// by a prior crash or force-quit and destroys them on the background lifecycle queue.
-    nonisolated static func destroyOrphanedAggregatesAsync() {
-        lifecycleQueue.async {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDevices,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var size: UInt32 = 0
-            guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
-                  size > 0 else { return }
-            let count = Int(size) / MemoryLayout<AudioDeviceID>.size
-            var ids = Array(repeating: AudioDeviceID(kAudioObjectUnknown), count: count)
-            guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
-                return
-            }
-
-            var tAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyTransportType,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var nameAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioObjectPropertyName,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            for devID in ids where devID != AudioDeviceID(kAudioObjectUnknown) {
-                var transport: UInt32 = 0
-                var tSize = UInt32(MemoryLayout<UInt32>.size)
-                guard AudioObjectGetPropertyData(devID, &tAddr, 0, nil, &tSize, &transport) == noErr,
-                      transport == kAudioDeviceTransportTypeAggregate else { continue }
-                var unmanaged: Unmanaged<CFString>?
-                var nSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-                guard AudioObjectGetPropertyData(devID, &nameAddr, 0, nil, &nSize, &unmanaged) == noErr,
-                      let name = unmanaged?.takeRetainedValue() as String?,
-                      name.hasPrefix("AdvancedAudioControl-") else { continue }
-                _ = AudioHardwareDestroyAggregateDevice(devID)
-            }
-        }
-    }
-
     func updateEQ(_ eq: DropletThreeBandEQ, mode: DropletEQMode = .basic) {
         renderState.eqProcessor.updateEQ(eq, mode: mode)
     }
@@ -1732,6 +1732,7 @@ final class DropletCoreAudioTap {
             let error = sessionRef.performActivateOnQueue(deviceUID: uid, mode: currentMode, gen: gen)
             if let completion {
                 Task { @MainActor in
+                    guard sessionRef.isCurrentGeneration(gen) else { return }
                     completion(error)
                 }
             }
@@ -1763,27 +1764,18 @@ final class DropletCoreAudioTap {
             )
             if let completion {
                 Task { @MainActor in
+                    guard sessionRef.isCurrentGeneration(gen) else { return }
                     completion(error)
                 }
             }
         }
     }
 
-    func invalidateAsync() {
+    func invalidateAsync(reason: String = "tap no longer needed") {
         _ = session.beginInvalidation()
         let sessionRef = session
         Self.lifecycleQueue.async {
-            sessionRef.performTeardownOnQueue()
-        }
-    }
-
-    /// Synchronous teardown used strictly during `DropletAudioEngine.deactivate()` so no HAL
-    /// callback can outlive droplet deactivation.
-    func invalidateSync() {
-        _ = session.beginInvalidation()
-        let sessionRef = session
-        Self.lifecycleQueue.sync {
-            sessionRef.performTeardownOnQueue()
+            sessionRef.performTeardownOnQueue(reason: reason)
         }
     }
 }

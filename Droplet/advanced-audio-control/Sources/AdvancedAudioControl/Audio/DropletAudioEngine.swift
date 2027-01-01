@@ -499,22 +499,22 @@ public final class DropletAudioEngine {
     @ObservationIgnored private var suppressHUD = true
     @ObservationIgnored private var suppressNextBoostHUD = false
 
-    @ObservationIgnored private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
-    @ObservationIgnored private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
-    @ObservationIgnored private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
-    @ObservationIgnored private var processesListenerBlock: AudioObjectPropertyListenerBlock?
-    @ObservationIgnored private var processRunningListenerBlocks: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
-    @ObservationIgnored private var processRunningOutputListenerBlocks: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
-    @ObservationIgnored private var processRunningInputListenerBlocks: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
-    @ObservationIgnored private var deviceAliveListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
-    @ObservationIgnored private var deviceOutputStreamListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
-    @ObservationIgnored private var deviceInputStreamListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
-    @ObservationIgnored private var deviceSampleRateListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
+    @ObservationIgnored private var devicesListenerBlock: DropletHALListener?
+    @ObservationIgnored private var defaultOutputListenerBlock: DropletHALListener?
+    @ObservationIgnored private var defaultInputListenerBlock: DropletHALListener?
+    @ObservationIgnored private var processesListenerBlock: DropletHALListener?
+    @ObservationIgnored private var processRunningListenerBlocks: [AudioObjectID: DropletHALListener] = [:]
+    @ObservationIgnored private var processRunningOutputListenerBlocks: [AudioObjectID: DropletHALListener] = [:]
+    @ObservationIgnored private var processRunningInputListenerBlocks: [AudioObjectID: DropletHALListener] = [:]
+    @ObservationIgnored private var deviceAliveListenerBlocks: [AudioDeviceID: DropletHALListener] = [:]
+    @ObservationIgnored private var deviceOutputStreamListenerBlocks: [AudioDeviceID: DropletHALListener] = [:]
+    @ObservationIgnored private var deviceInputStreamListenerBlocks: [AudioDeviceID: DropletHALListener] = [:]
+    @ObservationIgnored private var deviceSampleRateListenerBlocks: [AudioDeviceID: DropletHALListener] = [:]
     @ObservationIgnored private var lastKnownDeviceSampleRates: [AudioDeviceID: Double] = [:]
     @ObservationIgnored private var sampleRateDebounceTasks: [AudioDeviceID: Task<Void, Never>] = [:]
-    @ObservationIgnored private var volumeListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
-    @ObservationIgnored private var outputMuteListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
-    @ObservationIgnored private var inputMuteListenerBlocks: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
+    @ObservationIgnored private var volumeListenerBlocks: [AudioDeviceID: DropletHALListener] = [:]
+    @ObservationIgnored private var outputMuteListenerBlocks: [AudioDeviceID: DropletHALListener] = [:]
+    @ObservationIgnored private var inputMuteListenerBlocks: [AudioDeviceID: DropletHALListener] = [:]
 
     @ObservationIgnored private var processPollTimer: Timer?
     @ObservationIgnored private var preferredSettleTasks: [Task<Void, Never>] = []
@@ -624,7 +624,6 @@ public final class DropletAudioEngine {
         suppressHUD = true
 
         loadPreferences(from: host.preferences)
-        DropletCoreAudioTap.destroyOrphanedAggregatesAsync()
         refreshAllDevices(triggerPreferredSwitch: true)
         if autoSwitchPreferredDevices,
            let pinned = globalMasterDeviceUID,
@@ -747,8 +746,10 @@ public final class DropletAudioEngine {
 
         removeCoreAudioListeners()
 
+        // Droplet deactivation (including quit) must not wait for HAL while on MainActor.
+        // Each queued teardown owns its session and the HAL callback retain independently.
         for tap in taps.values {
-            tap.invalidateSync()
+            tap.invalidateAsync(reason: "engine deactivated")
         }
         taps.removeAll()
         host = nil
@@ -3004,18 +3005,6 @@ public final class DropletAudioEngine {
 
     // MARK: - Listeners & Timers
 
-    /// Builds a nonisolated CoreAudio property listener block registered on `DispatchQueue.main`.
-    /// Uses `MainActor.assumeIsolated` directly on the main queue (zero per-callback `Task` allocation).
-    private nonisolated static func makePropertyListener(
-        _ handler: @escaping @MainActor @Sendable () -> Void
-    ) -> AudioObjectPropertyListenerBlock {
-        return { _, _ in
-            MainActor.assumeIsolated {
-                handler()
-            }
-        }
-    }
-
     private func handleDefaultDeviceChanged(isInput: Bool) {
         let defID = readDefaultDeviceID(isInput: isInput)
         if isInput {
@@ -3056,49 +3045,18 @@ public final class DropletAudioEngine {
     private func installCoreAudioListeners() {
         let systemObject = AudioObjectID(kAudioObjectSystemObject)
 
-        var devicesAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let devBlock = Self.makePropertyListener { [weak self] in
+        devicesListenerBlock = DropletHALListener(systemObject, kAudioHardwarePropertyDevices) { [weak self] in
             self?.handleDeviceTopologyChanged()
         }
-        devicesListenerBlock = devBlock
-        AudioObjectAddPropertyListenerBlock(systemObject, &devicesAddr, DispatchQueue.main, devBlock)
-
-        var defOutAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let outBlock = Self.makePropertyListener { [weak self] in
+        defaultOutputListenerBlock = DropletHALListener(systemObject, kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in
             self?.handleDefaultDeviceChanged(isInput: false)
         }
-        defaultOutputListenerBlock = outBlock
-        AudioObjectAddPropertyListenerBlock(systemObject, &defOutAddr, DispatchQueue.main, outBlock)
-
-        var defInAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let inBlock = Self.makePropertyListener { [weak self] in
+        defaultInputListenerBlock = DropletHALListener(systemObject, kAudioHardwarePropertyDefaultInputDevice) { [weak self] in
             self?.handleDefaultDeviceChanged(isInput: true)
         }
-        defaultInputListenerBlock = inBlock
-        AudioObjectAddPropertyListenerBlock(systemObject, &defInAddr, DispatchQueue.main, inBlock)
-
-        var procAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let procBlock = Self.makePropertyListener { [weak self] in
+        processesListenerBlock = DropletHALListener(systemObject, kAudioHardwarePropertyProcessObjectList) { [weak self] in
             self?.scheduleRefreshAudioApps()
         }
-        processesListenerBlock = procBlock
-        AudioObjectAddPropertyListenerBlock(systemObject, &procAddr, DispatchQueue.main, procBlock)
     }
 
     private func installWorkspaceActivationObserver() {
@@ -3120,48 +3078,20 @@ public final class DropletAudioEngine {
     }
 
     private func removeCoreAudioListeners() {
-        let systemObject = AudioObjectID(kAudioObjectSystemObject)
-
-        if let block = devicesListenerBlock {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDevices,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
-            devicesListenerBlock = nil
-        }
-        if let block = defaultOutputListenerBlock {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
-            defaultOutputListenerBlock = nil
-        }
-        if let block = defaultInputListenerBlock {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
-            defaultInputListenerBlock = nil
-        }
-        if let block = processesListenerBlock {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyProcessObjectList,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
-            processesListenerBlock = nil
-        }
-
-        clearPerProcessAudioListeners()
-        clearDeviceTopologyListeners()
-        clearDeviceVolumeListeners()
+        devicesListenerBlock = nil
+        defaultOutputListenerBlock = nil
+        defaultInputListenerBlock = nil
+        processesListenerBlock = nil
+        processRunningListenerBlocks.removeAll()
+        processRunningOutputListenerBlocks.removeAll()
+        processRunningInputListenerBlocks.removeAll()
+        deviceAliveListenerBlocks.removeAll()
+        deviceOutputStreamListenerBlocks.removeAll()
+        deviceInputStreamListenerBlocks.removeAll()
+        deviceSampleRateListenerBlocks.removeAll()
+        volumeListenerBlocks.removeAll()
+        outputMuteListenerBlocks.removeAll()
+        inputMuteListenerBlocks.removeAll()
     }
 
     /// Handles CoreAudio device connect/disconnect and Bluetooth readiness transitions (e.g. AirPods
@@ -3211,39 +3141,20 @@ public final class DropletAudioEngine {
             removeDeviceTopologyListeners(for: devID)
         }
 
-        let added = validIDs.subtracting(deviceAliveListenerBlocks.keys)
-        for devID in added {
-            let block = Self.makePropertyListener { [weak self] in
-                self?.handleDeviceTopologyChanged()
+        for devID in validIDs {
+            let changed: @MainActor @Sendable () -> Void = { [weak self] in self?.handleDeviceTopologyChanged() }
+            if deviceAliveListenerBlocks[devID] == nil {
+                deviceAliveListenerBlocks[devID] = DropletHALListener(devID, kAudioDevicePropertyDeviceIsAlive, handler: changed)
             }
-            var aliveAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceIsAlive,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(devID, &aliveAddr),
-               AudioObjectAddPropertyListenerBlock(devID, &aliveAddr, DispatchQueue.main, block) == noErr {
-                deviceAliveListenerBlocks[devID] = block
+            if deviceOutputStreamListenerBlocks[devID] == nil {
+                deviceOutputStreamListenerBlocks[devID] = DropletHALListener(
+                    devID, kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeOutput, handler: changed
+                )
             }
-
-            var outStreamAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyStreamConfiguration,
-                mScope: kAudioDevicePropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(devID, &outStreamAddr),
-               AudioObjectAddPropertyListenerBlock(devID, &outStreamAddr, DispatchQueue.main, block) == noErr {
-                deviceOutputStreamListenerBlocks[devID] = block
-            }
-
-            var inStreamAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyStreamConfiguration,
-                mScope: kAudioDevicePropertyScopeInput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(devID, &inStreamAddr),
-               AudioObjectAddPropertyListenerBlock(devID, &inStreamAddr, DispatchQueue.main, block) == noErr {
-                deviceInputStreamListenerBlocks[devID] = block
+            if deviceInputStreamListenerBlocks[devID] == nil {
+                deviceInputStreamListenerBlocks[devID] = DropletHALListener(
+                    devID, kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeInput, handler: changed
+                )
             }
         }
 
@@ -3258,18 +3169,8 @@ public final class DropletAudioEngine {
             if initialRate > 0 {
                 lastKnownDeviceSampleRates[devID] = initialRate
             }
-            var rateAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyNominalSampleRate,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(devID, &rateAddr) {
-                let rateBlock = Self.makePropertyListener { [weak self] in
-                    self?.scheduleSampleRateCheck(forDeviceID: devID)
-                }
-                if AudioObjectAddPropertyListenerBlock(devID, &rateAddr, DispatchQueue.main, rateBlock) == noErr {
-                    deviceSampleRateListenerBlocks[devID] = rateBlock
-                }
+            deviceSampleRateListenerBlocks[devID] = DropletHALListener(devID, kAudioDevicePropertyNominalSampleRate) { [weak self] in
+                self?.scheduleSampleRateCheck(forDeviceID: devID)
             }
         }
     }
@@ -3337,135 +3238,41 @@ public final class DropletAudioEngine {
     private func removeSampleRateListener(for devID: AudioDeviceID) {
         sampleRateDebounceTasks.removeValue(forKey: devID)?.cancel()
         lastKnownDeviceSampleRates.removeValue(forKey: devID)
-        if let block = deviceSampleRateListenerBlocks.removeValue(forKey: devID) {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyNominalSampleRate,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
-        }
+        deviceSampleRateListenerBlocks.removeValue(forKey: devID)
     }
 
     private func removeDeviceTopologyListeners(for devID: AudioDeviceID) {
-        if let block = deviceAliveListenerBlocks.removeValue(forKey: devID) {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceIsAlive,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
-        }
-        if let block = deviceOutputStreamListenerBlocks.removeValue(forKey: devID) {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyStreamConfiguration,
-                mScope: kAudioDevicePropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
-        }
-        if let block = deviceInputStreamListenerBlocks.removeValue(forKey: devID) {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyStreamConfiguration,
-                mScope: kAudioDevicePropertyScopeInput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
-        }
+        deviceAliveListenerBlocks.removeValue(forKey: devID)
+        deviceOutputStreamListenerBlocks.removeValue(forKey: devID)
+        deviceInputStreamListenerBlocks.removeValue(forKey: devID)
         removeSampleRateListener(for: devID)
     }
 
-    private func clearDeviceTopologyListeners() {
-        let all = Set(deviceAliveListenerBlocks.keys)
-            .union(deviceOutputStreamListenerBlocks.keys)
-            .union(deviceInputStreamListenerBlocks.keys)
-            .union(deviceSampleRateListenerBlocks.keys)
-        for devID in all {
-            removeDeviceTopologyListeners(for: devID)
-        }
-    }
-
-    /// Attaches zero-latency CoreAudio listeners for `kAudioProcessPropertyIsRunning` and
-    /// `kAudioProcessPropertyIsRunningOutput` on every audio process object so Play/Pause
-    /// transitions (e.g. Kaset, SakuraCord, Yab, Music) appear instantaneously (< 5ms).
+    /// Observes play/pause and capture transitions without waiting for the next process poll.
     private func syncPerProcessAudioListeners(for processObjects: [AudioObjectID]) {
         let currentSet = Set(processObjects)
 
-        let removed = Set(processRunningListenerBlocks.keys).subtracting(currentSet)
-        for objID in removed {
-            removePerProcessListeners(for: objID)
-        }
-
-        let added = currentSet.subtracting(processRunningListenerBlocks.keys)
-        for objID in added {
-            let block = Self.makePropertyListener { [weak self] in
-                self?.scheduleRefreshAudioApps()
-            }
-            var runAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyIsRunning,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(objID, &runAddr),
-               AudioObjectAddPropertyListenerBlock(objID, &runAddr, DispatchQueue.main, block) == noErr {
-                processRunningListenerBlocks[objID] = block
-            }
-
-            var outAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyIsRunningOutput,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(objID, &outAddr),
-               AudioObjectAddPropertyListenerBlock(objID, &outAddr, DispatchQueue.main, block) == noErr {
-                processRunningOutputListenerBlocks[objID] = block
-            }
-
-            var inAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyIsRunningInput,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(objID, &inAddr),
-               AudioObjectAddPropertyListenerBlock(objID, &inAddr, DispatchQueue.main, block) == noErr {
-                processRunningInputListenerBlocks[objID] = block
-            }
-        }
-    }
-
-    private func removePerProcessListeners(for objID: AudioObjectID) {
-        if let block = processRunningListenerBlocks.removeValue(forKey: objID) {
-            var runAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyIsRunning,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(objID, &runAddr, DispatchQueue.main, block)
-        }
-        if let block = processRunningOutputListenerBlocks.removeValue(forKey: objID) {
-            var outAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyIsRunningOutput,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(objID, &outAddr, DispatchQueue.main, block)
-        }
-        if let block = processRunningInputListenerBlocks.removeValue(forKey: objID) {
-            var inAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyIsRunningInput,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(objID, &inAddr, DispatchQueue.main, block)
-        }
-    }
-
-    private func clearPerProcessAudioListeners() {
-        let allIDs = Set(processRunningListenerBlocks.keys)
+        let removed = Set(processRunningListenerBlocks.keys)
             .union(processRunningOutputListenerBlocks.keys)
             .union(processRunningInputListenerBlocks.keys)
-        for objID in allIDs {
-            removePerProcessListeners(for: objID)
+            .subtracting(currentSet)
+        for objID in removed {
+            processRunningListenerBlocks.removeValue(forKey: objID)
+            processRunningOutputListenerBlocks.removeValue(forKey: objID)
+            processRunningInputListenerBlocks.removeValue(forKey: objID)
+        }
+
+        for objID in currentSet {
+            let changed: @MainActor @Sendable () -> Void = { [weak self] in self?.scheduleRefreshAudioApps() }
+            if processRunningListenerBlocks[objID] == nil {
+                processRunningListenerBlocks[objID] = DropletHALListener(objID, kAudioProcessPropertyIsRunning, handler: changed)
+            }
+            if processRunningOutputListenerBlocks[objID] == nil {
+                processRunningOutputListenerBlocks[objID] = DropletHALListener(objID, kAudioProcessPropertyIsRunningOutput, handler: changed)
+            }
+            if processRunningInputListenerBlocks[objID] == nil {
+                processRunningInputListenerBlocks[objID] = DropletHALListener(objID, kAudioProcessPropertyIsRunningInput, handler: changed)
+            }
         }
     }
 
@@ -3474,117 +3281,38 @@ public final class DropletAudioEngine {
         let currentInputIDs = Set(inputDevices.map(\.deviceID))
 
         for devID in Set(volumeListenerBlocks.keys).subtracting(currentOutputIDs) {
-            if let block = volumeListenerBlocks.removeValue(forKey: devID) {
-                var addr = AudioObjectPropertyAddress(
-                    mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-                    mScope: kAudioDevicePropertyScopeOutput,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
-            }
+            volumeListenerBlocks.removeValue(forKey: devID)
         }
         for devID in Set(outputMuteListenerBlocks.keys).subtracting(currentOutputIDs) {
-            if let block = outputMuteListenerBlocks.removeValue(forKey: devID) {
-                var addr = AudioObjectPropertyAddress(
-                    mSelector: kAudioDevicePropertyMute,
-                    mScope: kAudioDevicePropertyScopeOutput,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
-            }
+            outputMuteListenerBlocks.removeValue(forKey: devID)
         }
         for devID in Set(inputMuteListenerBlocks.keys).subtracting(currentInputIDs) {
-            if let block = inputMuteListenerBlocks.removeValue(forKey: devID) {
-                var addr = AudioObjectPropertyAddress(
-                    mSelector: kAudioDevicePropertyMute,
-                    mScope: kAudioDevicePropertyScopeInput,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
-            }
+            inputMuteListenerBlocks.removeValue(forKey: devID)
         }
 
-        for dev in outputDevices {
-            let devID = dev.deviceID
+        for devID in currentOutputIDs {
             if volumeListenerBlocks[devID] == nil {
-                var addr = AudioObjectPropertyAddress(
-                    mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-                    mScope: kAudioDevicePropertyScopeOutput,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                if AudioObjectHasProperty(devID, &addr) {
-                    let block = Self.makePropertyListener { [weak self] in
-                        self?.syncVolumeFromHardware(deviceID: devID)
-                    }
-                    if AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block) == noErr {
-                        volumeListenerBlocks[devID] = block
-                    }
+                volumeListenerBlocks[devID] = DropletHALListener(
+                    devID, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput
+                ) { [weak self] in
+                    self?.syncVolumeFromHardware(deviceID: devID)
                 }
             }
             if outputMuteListenerBlocks[devID] == nil {
-                var addr = AudioObjectPropertyAddress(
-                    mSelector: kAudioDevicePropertyMute,
-                    mScope: kAudioDevicePropertyScopeOutput,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                if AudioObjectHasProperty(devID, &addr) {
-                    let block = Self.makePropertyListener { [weak self] in
-                        self?.syncMuteFromHardware(deviceID: devID, isInput: false)
-                    }
-                    if AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block) == noErr {
-                        outputMuteListenerBlocks[devID] = block
-                    }
+                outputMuteListenerBlocks[devID] = DropletHALListener(
+                    devID, kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput
+                ) { [weak self] in
+                    self?.syncMuteFromHardware(deviceID: devID, isInput: false)
                 }
             }
         }
-
-        for dev in inputDevices where inputMuteListenerBlocks[dev.deviceID] == nil {
-            let devID = dev.deviceID
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyMute,
-                mScope: kAudioDevicePropertyScopeInput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            guard AudioObjectHasProperty(devID, &addr) else { continue }
-            let block = Self.makePropertyListener { [weak self] in
+        for devID in currentInputIDs where inputMuteListenerBlocks[devID] == nil {
+            inputMuteListenerBlocks[devID] = DropletHALListener(
+                devID, kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeInput
+            ) { [weak self] in
                 self?.syncMuteFromHardware(deviceID: devID, isInput: true)
             }
-            if AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block) == noErr {
-                inputMuteListenerBlocks[devID] = block
-            }
         }
-    }
-
-    private func clearDeviceVolumeListeners() {
-        for (devID, block) in volumeListenerBlocks {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-                mScope: kAudioDevicePropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
-        }
-        volumeListenerBlocks.removeAll()
-
-        for (devID, block) in outputMuteListenerBlocks {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyMute,
-                mScope: kAudioDevicePropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
-        }
-        outputMuteListenerBlocks.removeAll()
-
-        for (devID, block) in inputMuteListenerBlocks {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyMute,
-                mScope: kAudioDevicePropertyScopeInput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
-        }
-        inputMuteListenerBlocks.removeAll()
     }
 
     private func syncMuteFromHardware(deviceID: AudioDeviceID, isInput: Bool) {

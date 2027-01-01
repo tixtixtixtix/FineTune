@@ -107,9 +107,9 @@ All shortcuts are **unbound by default** and configurable in **Droppy Settings �
 ## Installation
 
 ### Download a Release (Recommended)
-1. Download `AdvancedAudioControl.droplet.zip` from the [latest GitHub Release](https://github.com/tixtixtixtix/FineTune/releases/latest).
+1. Download `audiocontrol.droplet.zip` from the [latest GitHub Release](https://github.com/tixtixtixtix/FineTune/releases/latest).
 2. Unzip the archive to reveal `AdvancedAudioControl.droplet`.
-3. Double-click `AdvancedAudioControl.droplet` (or drag it into **Droppy → Settings → Droplets**) to install.
+3. Drag `AdvancedAudioControl.droplet` into **Droppy → Settings → Store → Local droplets** and approve the build.
 
 ### Build from Source
 Requires macOS 14+, Xcode, and the [DroppyKit CLI](https://getdroppy.app) (`droppykit`):

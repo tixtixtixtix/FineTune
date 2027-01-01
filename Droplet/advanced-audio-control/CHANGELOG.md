@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.13] - 2027-01-01
+
+- Moved CoreAudio listener removal and tap shutdown off the main queue when disabling the droplet or quitting Droppy.
+- Made teardown idempotent and kept render state alive until CoreAudio stops and deregisters its callback, without changing the real-time audio path.
+- Added HAL lifecycle tracing and a playback stress test for output switches and rapid enable/disable cycles.
+
 ## [1.0.0] - 2026-12-22
 
 - Added per-application volume sliders, output routing indicators, and Global Master selection in the notch.
