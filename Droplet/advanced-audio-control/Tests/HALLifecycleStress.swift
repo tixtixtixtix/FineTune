@@ -26,6 +26,17 @@ func read<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _
         let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone], mediaType: .audio, position: .unspecified)
         print("Capture devices: \(discovery.devices.count); output: \(uid)")
 
+        #if !BASELINE
+        let discoveryWorker = DropletHALDevices()
+        var topologyNotifications = 0
+        let topologyListener = DropletHALListener(system, kAudioHardwarePropertyDevices) {
+            topologyNotifications += 1
+        }
+        // Scan runs after listener registration on the same serial worker.
+        let baselineSnapshot = await scanDevices(discoveryWorker)
+        precondition(baselineSnapshot.defaultOutput == output && baselineSnapshot.outputs.contains { $0.deviceID == output })
+        #endif
+
         var alternateID: AudioDeviceID = 0
         let alternateUID = "aac-test-output-\(UUID())"
         if CommandLine.arguments.contains("--alternate") {
@@ -49,8 +60,7 @@ func read<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _
         var rendersWithSignal = 0
         for _ in 0..<20 {
             #if !BASELINE
-            var listener = DropletHALListener(system, kAudioHardwarePropertyDevices) {}
-            precondition(listener != nil)
+            var listener: DropletHALListener? = DropletHALListener(system, kAudioHardwarePropertyDevices) {}
             #endif
             let tap = DropletCoreAudioTap(pid: pid, processObjectIDs: [processObject], targetDeviceUID: uid, mode: .passiveMonitor)
             tap.isSpectrumActive = true
@@ -85,12 +95,22 @@ func read<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _
             tap.invalidateSync()
             tap.invalidateSync()
             #else
+            withExtendedLifetime(listener) {}
             listener = nil
+            #if BOTH
+            LiveAudioSpectrumTap.shared.release(token: token)
+            #endif
+            async let snapshotDuringStop = scanDevices(discoveryWorker)
             tap.invalidateAsync(reason: "stress-test disable")
             tap.invalidateAsync(reason: "stress-test repeated disable")
             await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                 DropletCoreAudioTap.lifecycleQueue.async { c.resume() }
             }
+            let snapshot = await snapshotDuringStop
+            precondition(snapshot.outputs.contains { $0.uid == uid })
+            #if BOTH
+            LiveAudioSpectrumTap.shared.retain(token: token)
+            #endif
             #endif
             precondition(!tap.isActiveOrActivating)
         }
@@ -114,6 +134,35 @@ func read<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _
         precondition(bothWithSignal > 0, "No Better Lyrics signal: check capture permission and usage description")
         #endif
         print(alternateID != 0 ? "40 virtual/built-in output transitions" : "Single output; forced rebuilds only")
+        #if !BASELINE
+        if alternateID != 0 {
+            let attached = await scanDevices(discoveryWorker)
+            precondition(attached.outputs.contains { $0.uid == alternateUID }, "Virtual output missing after connect")
+            precondition(AudioHardwareDestroyAggregateDevice(alternateID) == noErr)
+            alternateID = 0
+            let deadline = ContinuousClock.now + .seconds(3)
+            while await scanDevices(discoveryWorker).outputs.contains(where: { $0.uid == alternateUID }) {
+                precondition(ContinuousClock.now < deadline, "Virtual output still present after disconnect")
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            precondition(topologyNotifications > 0, "HAL did not deliver a device-list notification")
+            print("Virtual output connect/disconnect reflected in HAL notifications and snapshots")
+        }
+        withExtendedLifetime(topologyListener) {}
+        print("20 device snapshots completed while tap stops were scheduled")
+        #endif
         withExtendedLifetime(discovery) {}
     }
+
+    #if !BASELINE
+    private static func scanDevices(_ worker: DropletHALDevices) async -> DropletHALDevices.Snapshot {
+        await withCheckedContinuation { continuation in
+            DropletHALControl.queue.async {
+                let result = worker.perform(.init(scan: true), cancellation: DropletHALCancellation())
+                guard case .scanned(let snapshot?) = result else { preconditionFailure("No valid device snapshot") }
+                continuation.resume(returning: snapshot)
+            }
+        }
+    }
+    #endif
 }

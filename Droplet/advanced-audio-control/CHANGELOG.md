@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.14] - 2027-01-02
+
+- Moved CoreAudio device discovery, listener registration, and hardware controls off Droppy’s main thread so a stalled HAL call does not block the UI through these paths.
+- Coalesced device-change bursts, kept the last valid device list during refreshes, and discarded stale results after shutdown or re-enable.
+- Added regression checks for blocked discovery and playback stress with a second process tap active.
+
 ## [1.0.13] - 2027-01-01
 
 - Moved CoreAudio listener removal and tap shutdown off the main queue when disabling the droplet or quitting Droppy.

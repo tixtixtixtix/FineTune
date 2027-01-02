@@ -35,12 +35,12 @@ From `Droplet/advanced-audio-control`, compile the actual tap sources and run wi
 
 ```sh
 xcrun swiftc -swift-version 6 -O \
-  Sources/AdvancedAudioControl/Audio/{AudioModels,DropletBiquadDSP,DropletCoreAudioTap,DropletHALListener}.swift \
+  Sources/AdvancedAudioControl/Audio/{AudioModels,DropletBiquadDSP,DropletCoreAudioTap,DropletHALListener,DropletHALRefresh,DropletHALDevices}.swift \
   Tests/HALLifecycleStress.swift -o /tmp/aac-hal-stress
 /tmp/aac-hal-stress <playback-pid> --alternate
 ```
 
-`--alternate` creates a private test output, without changing the system default. To also run the Better Lyrics spectrum class, compile with `-D BOTH` and its `LiveAudioSpectrum.swift`; embed an Info.plist with `NSAudioCaptureUsageDescription` via `-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker /path/to/Info.plist`. System audio capture must be available. `-D BASELINE` supports building with the old three tap source files (omit `DropletHALListener.swift`).
+`--alternate` creates a private test output, without changing the system default. To also run the Better Lyrics spectrum class, compile with `-D BOTH` and its `LiveAudioSpectrum.swift`; embed an Info.plist with `NSAudioCaptureUsageDescription` via `-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker /path/to/Info.plist`. System audio capture must be available. `-D BASELINE` supports building with the old three tap source files (omit `DropletHALListener.swift`, `DropletHALRefresh.swift`, and `DropletHALDevices.swift`).
 
 ## Local results
 

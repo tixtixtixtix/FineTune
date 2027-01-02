@@ -1,7 +1,7 @@
 {
   "id": "advanced-audio-control",
   "name": "Advanced Audio Control",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "summary": "Per-app routing, 200% boost, 3-band EQ & device priority",
   "description": "Advanced Audio Control brings per-application volume sliders, output routing, 200% soft-limited boost mode, and an inline 3-band equalizer right into your notch.\n\nPowered by a CoreAudio process tap engine forked from FineTune, enhanced with automatic Preferred Devices output and input prioritization in Settings.",
   "category": "Media",
